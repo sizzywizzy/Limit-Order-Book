@@ -209,15 +209,140 @@ pool. The reverse order leaves a live index entry pointing at a recyclable slot 
 use-after-free that typically only manifests under load. This is the specific bug the sanitised
 differential CI job exists to catch.
 
+### 3.6 How the pieces fit
+
+Both engines satisfy one interface and emit the same events. `FastBook` owns four structures;
+`Level` holds only a head/tail pair, the FIFO's links live inside `FastOrder` in the pool, and
+the bitmap answers "best price" with no tree and no cursor to keep in step.
+
+```mermaid
+classDiagram
+    direction LR
+
+    class Book~Sink~ {
+        <<interface>>
+        +submit(id, side, type, price, qty)
+        +cancel(id)
+        +modify(id, new_price, new_qty)
+        +best_bid() Price
+        +best_ask() Price
+        +quantity_at(side, price) Quantity
+        +snapshot(side, out) size_t
+        +validate() error
+    }
+
+    class FastBook~Sink~ {
+        -Price base_
+        -size_t num_ticks_
+        -OptionSeries series_
+        -match(taker, side, limit, qty) Quantity
+        -rest(id, side, price, qty)
+        -remove_resting(slot)
+    }
+
+    class NaiveBook~Sink~ {
+        -vector~NaiveLevel~ sides_
+        -locate(id) Loc
+        -match(taker, side, limit, qty) Quantity
+    }
+
+    class TieredBitmap {
+        -vector~uint64~ l0_
+        -vector~uint64~ l1_
+        -uint64 l2_
+        +set(tick)
+        +clear(tick)
+        +first() uint32
+        +last() uint32
+        +next_above(tick) uint32
+        +next_below(tick) uint32
+    }
+
+    class Level {
+        +IndexFifo fifo
+        +Quantity agg
+        +uint32 count
+    }
+
+    class IndexFifo {
+        +uint32 head
+        +uint32 tail
+        +push_back(pool, slot)
+        +unlink(pool, slot)
+    }
+
+    class SlotPool~FastOrder~ {
+        -vector~FastOrder~ slots_
+        -uint32 free_head_
+        +acquire() uint32
+        +release(slot)
+    }
+
+    class FastOrder {
+        +OrderId id
+        +Price price
+        +Quantity qty
+        +uint32 prev
+        +uint32 next
+        +uint32 tick
+        +Side side
+    }
+
+    class IdIndex {
+        -vector~Cell~ table_
+        +insert(id, slot)
+        +find(id) uint32
+        +erase(id) bool
+    }
+
+    class Event {
+        +EventType type
+        +Side side
+        +RejectReason reason
+        +OrderId id
+        +OrderId maker_id
+        +Price price
+        +Quantity qty
+    }
+
+    class EventSink {
+        <<concept>>
+        +accepts(Event)
+    }
+
+    class OptionSeries {
+        +uint32 underlying_id
+        +uint32 expiry
+        +Price strike
+        +OptionRight right
+        +ExerciseStyle style
+    }
+
+    Book~Sink~ <|.. FastBook~Sink~ : implements
+    Book~Sink~ <|.. NaiveBook~Sink~ : implements
+    FastBook~Sink~ *-- "2 x num_ticks" Level : flat array, indexed by tick
+    FastBook~Sink~ *-- "2" TieredBitmap : occupancy, O(1) best price
+    FastBook~Sink~ *-- "1" SlotPool~FastOrder~ : all orders, pre-allocated
+    FastBook~Sink~ *-- "1" IdIndex : id to slot, O(1)
+    FastBook~Sink~ --> "1" OptionSeries : trades
+    Level *-- "1" IndexFifo : price-time queue
+    IndexFifo ..> FastOrder : links by u32 slot index
+    SlotPool~FastOrder~ o-- "capacity" FastOrder : owns
+    FastBook~Sink~ ..> Event : emits
+    NaiveBook~Sink~ ..> Event : emits
+    Event ..> EventSink : delivered to
+```
+
 ---
 
 ## 4. Operations
 
 ### 4.1 Submit
 
-Validation, in a fixed order shared by both engines (each failure emits `Rejected` with the
-matching reason and stops): id ≠ 0 → not a live duplicate → qty ≠ 0 → price in band (skipped
-for market orders) → capacity (limit orders only) → FOK availability pre-pass.
+Validation, in a fixed order shared by all three books (each failure emits `Rejected` with the
+matching reason and stops): book not halted → id ≠ 0 → not a live duplicate → qty ≠ 0 → price
+in band (skipped for market orders) → capacity (limit orders only) → FOK availability
+pre-pass.
 
 ```
 if order crosses the opposite side:
@@ -225,19 +350,36 @@ if order crosses the opposite side:
     emit a Trade event per fill (price = maker's price)
     fully consumed makers: unlink, un-index, release
     exactly emptied levels: clear the occupancy bit
+    a maker with the taker's own non-zero owner: apply the self-trade policy
 if quantity remains and the order type allows resting:
     acquire a slot, append to the level's FIFO tail, set the occupancy bit,
     insert into the id index, emit Accepted with the rested quantity
+otherwise:
+    emit Done with the unfilled quantity and the reason
 ```
+
+Every submit that is not rejected ends with exactly one `Accepted` or one `Done`, so a
+client always learns its order's fate from the stream (DECISIONS.md 012).
 
 Order-type behaviour on residual quantity:
 
 | Type | Residual after matching |
 |---|---|
-| Limit | Rests at its limit price (`Accepted` follows the trades) |
-| Market | Discarded (never rests; matches to the edge of the band) |
-| IOC | Discarded |
+| Limit | Rests at its limit price (`Accepted` follows the trades); `Done{Filled}` if nothing is left |
+| Market | Discarded with `Done{Expired}` (never rests; matches to the edge of the band) |
+| IOC | Discarded with `Done{Expired}` |
 | FOK | Impossible — availability is established *before* matching; insufficient depth rejects the whole order (`FokUnfillable`) with no partial execution |
+
+**Self-trade prevention** (DECISIONS.md 013). An order may carry an owner (16 bits, 0 = none).
+When the next maker in line has the taker's own non-zero owner, the book does not trade them:
+
+| Policy | The maker | The taker |
+|---|---|---|
+| `CancelNewest` (default) | Untouched | Stops; fills so far stand; ends with `Done{SelfTrade}` and does not rest |
+| `CancelOldest` | Removed with `Cancelled{SelfTrade}` | Keeps matching |
+
+The FOK pre-pass counts only what the policy lets the order reach, so an FOK is still all or
+nothing.
 
 ### 4.2 Cancel
 
@@ -265,6 +407,28 @@ This path has no loop and no search. That property is the design goal of the who
 Mirrors standard exchange behaviour: you may give up size without penalty, but you may not gain
 priority you did not earn by waiting (DECISIONS.md 006).
 
+### 4.4 Trading state
+
+`set_state(Open | Halted)` emits `StateChanged` when the state changes (DECISIONS.md 014).
+
+| While halted | |
+|---|---|
+| Submit, any type | `Rejected{Halted}`, checked before anything else |
+| Cancel | Works |
+| Modify, quantity down | Works, in place |
+| Modify that would re-enter (price change or quantity up) | `Rejected{Halted}`; the order stays as it was |
+
+Nothing matches while halted, because nothing can enter. There is no auction on reopening.
+
+### 4.5 Rebuilding from the event log
+
+`FastBook::replay(event)` applies one recorded event without matching and without emitting;
+`ob::rebuild(book, log)` feeds it a whole log and returns how many events it applied
+(DECISIONS.md 015). An empty book of the same geometry, given the whole stream in order,
+ends up with the same levels, orders, owners, queue order and trading state. Each event is
+checked against the current book first (a fill must be against the order at the front of the
+best level, for example), and the first one that does not fit stops the rebuild.
+
 ---
 
 ## 5. Event output
@@ -275,19 +439,23 @@ into a compile-time sink — no virtual dispatch, no allocation (DECISIONS.md 00
 
 | Event | Emitted when | Payload notes |
 |---|---|---|
-| `Accepted` | An order (or its residual) comes to rest | qty = rested quantity |
+| `Accepted` | An order (or its residual) comes to rest | qty = rested quantity; owner |
 | `Trade` | A match occurs | id = taker, maker_id = maker, price = maker's price, side = taker side |
 | `Reduced` | In-place quantity reduction | qty = new remaining |
-| `Cancelled` | A resting order leaves by request (cancel, modify-to-zero, or the cancel half of a replace) | qty = remaining at removal |
-| `Rejected` | An operation is refused | `RejectReason`: InvalidId, DuplicateId, ZeroQuantity, PriceOutOfRange, CapacityExhausted, FokUnfillable, UnknownOrder |
+| `Cancelled` | A resting order leaves without trading | qty = remaining at removal; `end` = Requested (cancel, modify-to-zero, the cancel half of a replace) or SelfTrade |
+| `Done` | An incoming order finishes without resting | qty = unfilled quantity; `end` = Filled, Expired (market, IOC) or SelfTrade |
+| `StateChanged` | The trading state changes | qty = the new state |
+| `Rejected` | An operation is refused | `RejectReason`: InvalidId, DuplicateId, ZeroQuantity, PriceOutOfRange, CapacityExhausted, FokUnfillable, UnknownOrder, Halted |
+
+An event is 40 bytes. `end` and `owner` occupy what was padding before they existed.
 
 There is deliberately no `BookUpdate` event: every aggregate change is derivable from the
-stream above, and the property harness proves that continuously by reconstructing book state
-from events alone.
+stream above, and the property harness checks that after every operation by reconstructing
+book state from events alone.
 
 **Determinism requirement.** The same input sequence must produce a value-identical event
-stream across runs and across both engines. This is the property differential testing checks,
-after every single operation.
+stream across runs and across all three books. This is the property differential testing
+checks, after every single operation.
 
 ---
 
@@ -300,28 +468,76 @@ This is a deliberate scope decision, not an oversight: a matching engine core is
 single-threaded precisely because the sequencing *is* the product — price-time priority
 requires a total order over events, and concurrent mutation would destroy it.
 
-Feeding the engine from another thread (as a market data feed handler would) is done with a
-single-producer single-consumer queue outside the engine, not with locks inside it.
+Feeding the engine from another thread is done with a single-producer single-consumer queue
+outside the engine, not with locks inside it. `include/ob/spsc_ring.hpp` is that queue, and
+`tools/ob_pipeline` uses two of them (DECISIONS.md 017):
+
+```
+ bytes ─▶ reader ══ring══▶ matcher ══ring══▶ publisher ─▶ bytes
+          decode           owns the book      encode, checksum
+```
+
+The ring is bounded and a full ring makes the producer wait, so the matcher's pace limits
+the reader and nothing is dropped. Each index has one writer; the writer stores it with
+release ordering after filling the slot and the other side loads it with acquire ordering
+before reading the slot. Each side keeps a private copy of the other's index and refreshes
+it only when the ring looks full or empty, so in between a push or a pop touches only its
+own cache line and the slot. RESULTS.md has what the hand-off costs.
 
 ---
 
-## 7. Complexity summary
+## 7. Market data in: the ITCH replay
 
-| Operation | Reference | Optimised |
+`feed/itch.hpp` reads NASDAQ TotalView-ITCH 5.0 in the length-prefixed file format;
+`feed/itch_replay.hpp` applies one symbol's messages to a book (DECISIONS.md 016). The feed
+code is outside `include/ob/` and is not part of the engine.
+
+ITCH reports what the exchange did, not what it was asked to do, so each message becomes a
+call on the book's ordinary interface and the engine's reply is compared with the feed:
+
+| ITCH message | Call on the book | Expected |
 |---|---|---|
-| Add, passive, existing level | O(log P) find + O(1) append | O(1) |
-| Add, passive, new level | O(P) vector splice | O(1) |
-| Add, aggressive | O(k) | O(k) |
-| Cancel | O(N) scan | **O(1)** |
-| Modify, quantity down | O(N) scan | **O(1)** |
-| Modify, cancel-replace | O(N) + insert | O(1) |
-| Best bid / ask | O(1) | O(1) — three word ops |
-| Level-2 snapshot, d rows | O(d) | O(d) |
+| `A`, `F` add order | `submit` limit | `Accepted`, no trade |
+| `E` executed, and the order is first in line at the best price | `submit` IOC on the other side for the executed shares | `Trade` against that order, then `Done{Filled}` |
+| `E` executed, any other order | reduce or cancel, and count a divergence | — |
+| `C` executed at another price | reduce or cancel (not checkable: an auction, usually) | — |
+| `X` partial cancel | `modify` down | `Reduced` |
+| `D` delete | `cancel` | `Cancelled` |
+| `U` replace | `cancel`, then `submit` under the new reference | back of the new queue |
+| `P` hidden trade, `Q` cross | none: the displayed book is not affected | — |
+
+An order that a continuous book cannot hold where the exchange put it (it would cross, its
+price is not a whole tick, or it is outside the band) is parked: tracked by the replay and
+kept off the book. At the end the book must hold exactly the orders the feed says are open.
+For each execution that was not first in line the replay records the half hour it fell
+in, whether either order came from a replace or was on the book before the open, and
+whether the executed order has the lower reference number, which is what makes the
+divergences on a real day explainable (RESULTS.md).
+The calls made are recorded, so the same stream can be timed on `FastBook` and on the
+`std::map` baseline.
+
+---
+
+## 8. Complexity summary
+
+| Operation | `NaiveBook` (oracle) | `MapBook` (baseline) | `FastBook` |
+|---|---|---|---|
+| Add, passive, existing level | O(log P) find + O(1) append | O(log P) | O(1) |
+| Add, passive, new level | O(P) vector splice | O(log P) | O(1) |
+| Add, aggressive | O(k) | O(k) | O(k) |
+| Cancel | O(N) scan | O(1) expected | O(1) expected |
+| Modify, quantity down | O(N) scan | O(1) expected | O(1) expected |
+| Modify, cancel-replace | O(N) + insert | O(log P) | O(1) expected |
+| Best bid / ask | O(1) | O(1) | O(1), three word ops |
+| Level-2 snapshot, d rows | O(d) | O(d) | O(d) |
+| Allocations per operation | list and vector nodes | up to three nodes | none |
 
 *P* = active price levels, *N* = resting orders, *k* = orders consumed by the aggressor.
+Every add also checks the id for a duplicate first: O(N) in the oracle, O(1) expected in the
+other two.
 
-The reference engine's O(N) cancel is the honest description of "no index at all"; the fast
-engine's O(1) is by construction — the code path contains no loop. Both engines allocate
-nothing per operation except the reference engine's list/vector nodes; the fast engine
-allocates only at construction, a claim proved by a counting allocator in the property layer,
-not asserted.
+`MapBook` (`baseline/book_map.hpp`, DECISIONS.md 011) is the conventional `std::map` book and
+is what benchmark speedups are measured against. It and `FastBook` are in the same complexity
+class for cancel; the difference between them is allocation and memory layout, and RESULTS.md
+measures it. `FastBook` allocates only at construction, which the property layer checks with a
+counting allocator.

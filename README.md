@@ -2,419 +2,265 @@
 
 [![build and test](https://github.com/sizzywizzy/Limit-Order-Book/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sizzywizzy/Limit-Order-Book/actions/workflows/ci.yml?query=branch%3Amain)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C?logo=cplusplus&logoColor=white)](https://en.cppreference.com/w/cpp/23)
-[![CMake 3.16+](https://img.shields.io/badge/CMake-3.16%2B-064F8C?logo=cmake&logoColor=white)](https://cmake.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-A price-time priority matching engine for a single European option series, in C++23, built as
-two interchangeable engines behind one interface: a reference oracle on sorted vectors and
-lists, and an optimised engine with a **zero-allocation hot path** — flat price-level arrays, a
-three-tier occupancy bitmap for O(1) best-price tracking, intrusive index-linked FIFOs, a
-pre-allocated order pool, and a flat open-addressing id index. **No `std::map`, no
-`std::unordered_map`, no heap structure anywhere in engine code** — and no heap *allocation*
-after construction, proved by a counting allocator rather than asserted.
+A price-time priority matching engine for one European option series, in C++23, with a
+NASDAQ ITCH replay that checks its matching against a real exchange day and a three-thread
+pipeline around it.
 
-The design goal is not fast matching. It is **O(1) cancellation** — because cancels, not
-trades, are what an exchange actually processes.
+The engine, `FastBook`, keeps price levels in a flat array indexed by tick, finds the best
+price with a three-tier bitmap, queues orders at a level in an intrusive list of pool slots,
+and looks orders up by id in an open-addressing table. It contains no `std::map`,
+`std::unordered_map` or heap, and it does not allocate after construction.
+
+Two other books implement the same interface and emit the same events:
+
+- **`NaiveBook`**, the correctness oracle: sorted vectors, linked lists, and a linear scan for
+  every id lookup. It is slow and easy to check by reading. The engine is tested against it.
+- **`MapBook`**, the performance baseline: the conventional `std::map` + `std::list` +
+  `std::unordered_map` book. Every speedup below is against this one.
 
 | | |
 |---|---|
-| **Working today** | Both engines · full order-type set (limit, market, IOC, FOK) · modify semantics · deterministic event stream · three test layers green (10,000 property sequences, 1,000,000-op differential) · benchmark harness · depth scaling sweep · one optimisation pass with before/after · generated results dashboard |
-| **Not built yet** | Hardware-counter profiling (written; this machine's PMU is not visible to WSL2) · cancel-ratio sweep · self-trade prevention |
-| **Updated** | August 2026 |
-
----
-
-## Why this exists
-
-Cancels and modifications dominate real exchange message flow — the overwhelming majority of
-orders die by cancellation, never by trade. An engine tuned for fast matching but slow
-cancellation is tuned for the rare case.
-
-Every significant design decision here follows from that one fact. The intrusive lists, the
-order pool, the tiered bitmap and the flat id index all exist so that cancellation requires no
-search, no allocation and no scan. The reference engine exists so that the optimised one can be
-*proved* equivalent rather than assumed correct.
-
----
+| **Engine** | Limit, market, IOC and FOK orders · cancel · modify (in-place reduce, otherwise cancel-replace) · self-trade prevention · halted and open states · a terminal event for every order · rebuild from the event log · level-2 snapshots |
+| **Around it** | ITCH 5.0 reader and replay ([below](#real-data-itch-replay)) · read, match and publish on three threads joined by lock-free rings ([below](#three-threads)) · latency benchmark with depth and capacity sweeps |
+| **Checked by** | Unit, property and differential tests on all three books · ASan, UBSan and ThreadSanitizer · two fuzz targets · coverage and format checks in CI |
+| **Not done** | A run on bare-metal Linux with hardware counters · auctions · more than one instrument |
+| **Last measured** | December 2026, on a laptop — see [RESULTS.md](RESULTS.md) for the conditions |
 
 ## Results
 
-Median of 5 seeded runs, i7-13700H, g++ 16.2 `-O2 -march=native`, unpinned laptop — full
-environment, spread and threats to validity in [RESULTS.md](RESULTS.md). Nanoseconds per
-operation:
+`FastBook` against `MapBook` on the same operation stream: 5 seeds × 2,000,000
+operations, about 200 resting orders, nanoseconds per operation. Speedup is the
+baseline divided by the engine, taken per seed; the figure shown is the median seed.
 
-| Operation | Engine | p50 | p99 | p99.9 |
-|---|---|---|---|---|
-| Cancel | reference | 880 | 2,492 | 6,130 |
-| Cancel | **optimised** | **138** | **408** | **794** |
-| Add (passive) | reference | 1,494 | 2,734 | 24,584 |
-| Add (passive) | **optimised** | **119** | **387** | **639** |
-| Add (aggressive) | reference | 1,369 | 3,385 | 16,771 |
-| Add (aggressive) | **optimised** | **230** | **610** | **1,175** |
-| Modify (qty down) | reference | 1,271 | 3,261 | 16,059 |
-| Modify (qty down) | **optimised** | **89** | **308** | **646** |
+| Operation | Share of flow | map p50 | fast p50 | Speedup | map p99 | fast p99 | Speedup |
+|---|---|---|---|---|---|---|---|
+| Cancel | 45% | 226 | 114 | **1.97×** | 526 | 308 | **1.67×** |
+| Add, rests | 48% | 376 | 235 | **1.60×** | 832 | 420 | **1.94×** |
+| Add, trades | 5% | 123 | 241 | **0.53×** | 1,270 | 485 | **2.57×** |
+| Reduce in place | 2% | 98 | 92 | **1.05×** | 149 | 159 | **0.70×** |
 
-Steady-state allocations in the optimised engine over 100,000 operations: **0** (counted, not
-asserted).
+`FastBook` is about twice as fast as the `std::map` book on cancel, which is the operation
+it is designed around, and 1.6× on orders that rest. It is **slower at the median on orders
+that trade on arrival** (0.53×) while being 2.6× faster on the same operation at p99, and
+in-place reduce is level at the median and slower in the tail. The slow median is the id
+index: each new id probes a random slot of a 2 MiB table, where the baseline's hash table
+gets consecutive buckets for consecutive ids. The capacity sweep in RESULTS.md shows that
+directly.
 
-One book size proves little, so here is the measurement that actually tests the design. Across
-a **174× increase in book size** (46 → 8,019 resting orders), the reference engine's cancel p50
-grew **159×** and the optimised engine's grew **2.2×**:
+What is under the baseline matters as much as the engine does. Under Linux (WSL2, glibc)
+the same four rows read 1.72×, 1.13×, 0.55× and 0.97× at the median. On the real AAPL
+order stream from the replay below, the engine averages 205 ns a call against 383 ns on
+Windows and 244 ns against 326 ns under Linux; on a generated stream with the same
+settings the `std::map` book is the faster of the two under Linux (196 ns against 239 ns).
+
+Against book size, both books cancel in roughly constant time and the oracle's scan does not:
 
 ![cancel latency vs book size](docs/figures/latency_vs_depth.png)
 
-The optimised engine is not perfectly flat, and that is the honest part: its cancel path has no
-loop, so the growth is the memory hierarchy, not the algorithm. Holding the book fixed and
-growing the allocated footprint 1024× costs only 1.11× — so what matters is the number of
-distinct *live* entries touched, not the size of the structures around them
-([evidence](RESULTS.md#profiling-evidence)).
+Method, the full percentile tables, the sweeps and the caveats are in [RESULTS.md](RESULTS.md).
+These are numbers from a laptop, not from a tuned server.
 
-**Every figure here is generated, none typed.** One `scripts/plot.py` invocation over the ten
-sample CSVs writes this table, the figures in RESULTS.md, *and* the dashboard's data, all from
-the same median run — so a stale plot or a dashboard that disagrees with RESULTS.md is not
-possible. The pipeline is four commands:
-[Reproducing these numbers](RESULTS.md#reproducing-these-numbers).
+## Real data: ITCH replay
 
----
+`tools/itch_replay` reads a NASDAQ TotalView-ITCH 5.0 file and replays one symbol through
+the book. ITCH is the exchange's output: it says which resting order was executed, not what
+the incoming order was. So for each execution the replay asks the book whether that order
+is first in line at the best price. If it is, it sends the matching order through the
+engine and requires the same fill; if it is not, it counts a divergence and applies the
+exchange's outcome. At the end the book must hold exactly the orders the feed says are open.
 
-## Quickstart
+```bash
+gzip -dc 12302019.NASDAQ_ITCH50.gz | ./build/tools/itch_replay --symbol=AAPL -
+gzip -dc 12302019.NASDAQ_ITCH50.gz | ./build/tools/itch_replay --list -   # busiest symbols
+```
 
-Requires CMake 3.16+ and a C++23 compiler (g++ 13+ / clang 17+). Catch2 v3 is fetched at
-configure time, or used from the system if already installed.
+The file is NASDAQ's, from the sample directory at `emi.nasdaq.com/ITCH/Nasdaq ITCH/`; it
+is 3.5 GB and is not in this repository.
+
+Run on NASDAQ's public sample day for **30 December 2019** (268,744,780 messages), six of
+the most active symbols:
+
+| Symbol | Orders | Executions checked | First in line, same fill | At the best price, not first | Away from the best price |
+|---|---|---|---|---|---|
+| AAPL | 795,712 | 60,203 | 59,552 (98.92%) | 651 | 0 |
+| MSFT | 630,899 | 34,739 | 33,664 (96.91%) | 1,075 | 0 |
+| AMD | 733,505 | 36,922 | 36,511 (98.89%) | 411 | 0 |
+| MU | 421,981 | 21,513 | 21,404 (99.49%) | 109 | 0 |
+| QQQ | 1,221,096 | 21,075 | 20,921 (99.27%) | 154 | 0 |
+| SPY | 1,109,146 | 41,198 | 41,198 (100.00%) | 0 | 0 |
+| **All six** | 4,912,339 | 215,650 | **213,250 (98.89%)** | 2,400 | 0 |
+
+**The exchange executed the order this engine had first in line 98.9% of the time,
+and never executed an order away from the best price.** Every message applied cleanly and
+the book ends the day as the feed says.
+
+The 2,400 exceptions are not random. 85% fall in the half
+hour after the open, none involves a replace, and **in every one of them the executed
+order has the lowest reference number of any order at its price**: it was the order the
+exchange had received first, and the feed showed it joining the book later. Ranked by time
+of receipt it was first in line. That points at orders held for the regular session being
+ranked by their entry time when they are released at the open, which a replay in feed
+order cannot see. RESULTS.md has the breakdown and separates what is measured from what is
+inferred.
+
+## Three threads
+
+`tools/ob_pipeline` runs a reader, the matcher and a publisher on three threads joined by
+two single-producer single-consumer rings (`include/ob/spsc_ring.hpp`), and compares that
+with the same work on one thread. The book itself stays single-threaded.
+
+| | One thread | Three threads |
+|---|---|---|
+| Throughput, saturated | 3.23 M messages/s | 1.62 M messages/s (0.50×) |
+| Arrival to published, p50, at 807,000 messages/s | 0.41 µs | 1.89 µs |
+| of which the two ring hops, p50 | — | 0.44 µs + 0.69 µs |
+
+Three threads are slower here. A message is about 310 ns of work on one thread, which is
+less than a single hand-off costs on this machine, so the pipeline spends more on moving
+messages between cores than it saves. Both arrangements emit the same events, checked on
+every run. RESULTS.md has the full output and what it does and does not show.
+
+## Build and test
+
+Needs CMake 3.16+ and a C++23 compiler (g++ 13+ or clang 17+). Catch2 v3 is fetched at
+configure time unless it is already installed.
 
 ```bash
 git clone https://github.com/sizzywizzy/Limit-Order-Book.git && cd Limit-Order-Book
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/ob_demo        # one European series, a few orders, events + L2 depth
+./build/ob_demo        # a few orders into one series: events and depth on stdout
+./build/tools/itch_synth --out=day.itch && ./build/tools/itch_replay --symbol=OBSYN day.itch
+./build/tools/ob_pipeline --cpus=2,4,6           # three different physical cores
 ```
 
-**No CMake or Catch2 available?** The standalone runner needs nothing but a compiler and runs
-the same harness, scenarios, differential and zero-alloc layers:
+Without CMake or Catch2, one file runs the same checks:
 
 ```bash
 g++ -std=c++23 -O2 -I include tests/standalone_runner.cpp -o ob_check
-./ob_check                      # CI-sized: fuzz + scenarios + properties + differential
-./ob_check 10000 300 1000000    # the full definition-of-done run (~40 s)
+./ob_check                      # CI-sized
+./ob_check 10000 300 1000000    # full size, about a minute
 ```
 
-<details>
-<summary><b>Build options</b></summary>
-
-| Option | Default | Purpose |
+| CMake option | Default | Purpose |
 |---|---|---|
-| `OB_BUILD_TESTS` | `ON` | Build the four test executables |
+| `OB_BUILD_TESTS` | `ON` | Build the test executables |
 | `OB_BUILD_BENCH` | `ON` | Build `ob_bench` |
-| `OB_WERROR` | `OFF` | Warnings as errors — CI sets this |
-| `OB_NATIVE` | `OFF` | `-march=native`; **required for any benchmark run** |
+| `OB_BUILD_TOOLS` | `ON` | Build `itch_replay`, `itch_synth` and `ob_pipeline` |
+| `OB_WERROR` | `OFF` | Warnings as errors (CI sets it) |
+| `OB_NATIVE` | `OFF` | `-march=native`; use it for benchmark builds |
 | `OB_SANITIZE` | `OFF` | ASan + UBSan |
+| `OB_TSAN` | `OFF` | ThreadSanitizer, for the ring and the pipeline |
+| `OB_COVERAGE` | `OFF` | Coverage instrumentation |
+| `OB_FUZZ` | `OFF` | Fuzz targets: libFuzzer under Clang, a mutation driver otherwise |
 
-The sanitised build exists for one specific bug. Returning an order slot to the pool while the
-id index still points at it is a use-after-free that typically surfaces only under load, so it
-is checked mechanically rather than by reading the code:
+### Tests
 
-```bash
-cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug -DOB_SANITIZE=ON
-cmake --build build-asan -j && ctest --test-dir build-asan --output-on-failure
-```
+| Layer | Executable | Checks |
+|---|---|---|
+| Unit | `ob_test_basic` | Value types, the bitmap and id index; every order type, modify case, reject reason, self-trade policy and halt rule on all three books; rebuild from a log |
+| Property | `ob_test_properties` | Invariants after every operation of seeded random sequences on all three books, including one terminal event per order; rebuild from the log, then identical behaviour; replay determinism; zero allocations in `FastBook` after warm-up |
+| Differential | `ob_test_differential` | `FastBook` against `NaiveBook` and against `MapBook`: event streams compared after every operation, book state at checkpoints, under both self-trade policies |
+| Feed | `ob_test_feed` | ITCH framing and every decoded field; the replay's handling of each message type and each kind of divergence; a generated day through all three books |
+| Pipeline | `ob_test_pipeline` | The ring on one thread and across two; three threads emit the same events as one |
+| All of it, no framework | `ob_test_standalone` | The same scenarios and harness, built from one file |
 
-</details>
+At full size that is 10,000 random sequences per book and 1,000,000 differential operations
+per pair. CI builds with gcc and clang, and runs the suite again under ASan + UBSan, the
+pipeline tests under ThreadSanitizer, each fuzz target for a minute under libFuzzer, a
+coverage report, and a format check. What was run for the numbers in this repository, and
+what was not, is in [RESULTS.md](RESULTS.md#correctness).
 
-<details>
-<summary><b>Benchmarks</b></summary>
+## Benchmark
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DOB_NATIVE=ON && cmake --build build -j
-./build/bench/ob_bench --engine=fast  --orders=2000000 --seed=1 --out=data/fast.csv
-./build/bench/ob_bench --engine=naive --orders=300000  --seed=1 --out=data/naive.csv
-cat data/fast.csv <(tail -n +2 data/naive.csv) > data/results.csv
-python3 scripts/plot.py data/results.csv --outdir docs/figures
+bash scripts/run_bench.sh ./build/bench/ob_bench data      # 5 seeds x 3 books
+python3 scripts/plot.py data/*_s*.csv --outdir docs/figures
+python3 scripts/sweep_depth.py --bench ./build/bench/ob_bench
+python3 scripts/sweep_capacity.py --bench ./build/bench/ob_bench
 ```
 
-`ob_bench` prints its seed, mix, timer and calibration with every run; one CSV row per measured
-operation (`engine,operation,latency_ns`), percentiles computed only in the plot script so the
-raw sample set stays available. Methodology — warm-up discard, per-operation buckets,
-median-of-5-seeds — in [RESULTS.md](RESULTS.md#methodology).
+`ob_bench` writes one CSV row per timed operation. It also prints a checksum of the events
+it produced; `run_bench.sh` stops if the books disagree on it for any seed, so a speedup is
+always between two runs that did the same work.
 
-</details>
+`python3 scripts/build_dashboard.py` then writes `docs/dashboard.html`, a single page with the
+same numbers and a replay of a recorded run.
 
----
-
-## Repository layout
+## Layout
 
 ```
-include/ob/
-  types.hpp              Price, Quantity, OrderId, Side, OrderType, LevelView   ✅
-  instrument.hpp         European option series (the only representable style)  ✅
-  events.hpp             deterministic event stream + compile-time sinks        ✅
-  order.hpp              the reference engine's order value type                ✅
-  book_naive.hpp         reference engine: sorted vectors + lists, no index     ✅
-  book_fast.hpp          optimised engine                                       ✅
-  pool.hpp               pre-allocated slot pool + free list                    ✅
-  intrusive_list.hpp     index-linked intrusive FIFO                            ✅
-  bitmap.hpp             three-tier occupancy bitmap (O(1) best price)          ✅
-  id_index.hpp           flat open-addressing id → slot index                   ✅
-src/demo.cpp             one series end-to-end: orders in, events + depth out   ✅
-tests/
-  harness.hpp            seeded flow generator + event-ledger invariants        ✅
-  scenarios.hpp          the unit scenario set, engine-generic                  ✅
-  test_basic.cpp         value types, components, scenarios on both engines    ✅
-  test_properties.cpp    invariants after every op, replay, zero-alloc proof    ✅
-  test_differential.cpp  naive vs fast, whole-stream equality                   ✅
-  standalone_runner.cpp  everything above with zero dependencies                ✅
-bench/
-  generator.hpp/.cpp     cancel-heavy synthetic flow, event-driven targeting    ✅
-  bench_main.cpp         latency harness (rdtsc, per-op buckets, CSV)           ✅
-scripts/plot.py          percentile tables and figures from CSV                 ✅
+include/ob/            the engine: FastBook, its structures, NaiveBook, the SPSC ring, types
+baseline/book_map.hpp  MapBook, the std::map baseline (not part of the engine)
+feed/                  ITCH 5.0 reader, writer, replay and the generated day
+tools/                 itch_replay, itch_synth, ob_pipeline
+src/demo.cpp           one series end to end
+tests/                 harness, scenarios, five Catch2 layers, the standalone runner
+fuzz/                  fuzz targets for the ITCH reader and for the three books
+bench/                 flow generator, latency harness, timer, hardware-counter reader
+scripts/               benchmark runner, sweeps, plots, dashboard, format check, bare-metal run
+docs/figures/          generated tables and figures
 ```
 
-| Document | Answers |
+| Document | Contents |
 |---|---|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | What the system is — components, operations, complexity |
-| [DECISIONS.md](DECISIONS.md) | Why each choice was made, and what was rejected (001–010) |
-| [RESULTS.md](RESULTS.md) | How performance is measured, and what was measured |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Components, operations, events, threads, the ITCH replay, complexity |
+| [DECISIONS.md](DECISIONS.md) | Each design choice and the alternatives rejected (001–017) |
+| [RESULTS.md](RESULTS.md) | How performance is measured and what was measured |
+| [CHANGELOG.md](CHANGELOG.md) | Versions; the current one is in `include/ob/version.hpp` |
 
----
+## Design
 
-## Scope
-
-**Instrument** — one **European option series** per book (`OptionSeries`: underlying, expiry,
-strike, call/put). European exercise means no intraday lifecycle events can touch resting
-orders, which is what lets the matching core stay instrument-agnostic *by construction* —
-`ExerciseStyle` has exactly one value, so American is unrepresentable, not merely unhandled
-([DECISIONS.md 009](DECISIONS.md)).
-
-**Order types** — limit (passive and aggressive), market, immediate-or-cancel, fill-or-kill
-(with a no-partial-execution pre-pass).
-
-**Operations** — add; O(1) cancel; modify (in-place quantity reduction preserving queue
-position, cancel-replace on price change or increase); partial fills across multiple levels;
-level-2 snapshots; per-order open-quantity query; a deterministic
-Accepted/Trade/Reduced/Cancelled/Rejected event stream through a compile-time sink.
-
-**Guarantees the tests enforce**
-
-- Deterministic: identical input produces a value-identical event stream, across runs and
-  across both engines — checked after every operation, not at the end.
-- Zero heap allocation in the optimised engine after construction — proved with a counting
-  global allocator, continuously, in the test suite.
-- The book never crosses; aggregates never drift; no ghost levels — asserted after every
-  operation in the property layer.
-
----
-
-## Architecture
-
-Both engines satisfy one interface and emit the same events; the optimised one composes four
-owned structures, none of which is a map or a heap.
-
-```mermaid
-classDiagram
-    direction LR
-
-    class Book~Sink~ {
-        <<interface>>
-        +submit(id, side, type, price, qty)
-        +cancel(id)
-        +modify(id, new_price, new_qty)
-        +best_bid() Price
-        +best_ask() Price
-        +quantity_at(side, price) Quantity
-        +snapshot(side, out) size_t
-        +validate() error
-    }
-
-    class FastBook~Sink~ {
-        -Price base_
-        -size_t num_ticks_
-        -OptionSeries series_
-        -match(taker, side, limit, qty) Quantity
-        -rest(id, side, price, qty)
-        -remove_resting(slot)
-    }
-
-    class NaiveBook~Sink~ {
-        -vector~NaiveLevel~ sides_
-        -locate(id) Loc
-        -match(taker, side, limit, qty) Quantity
-    }
-
-    class TieredBitmap {
-        -vector~uint64~ l0_
-        -vector~uint64~ l1_
-        -uint64 l2_
-        +set(tick)
-        +clear(tick)
-        +first() uint32
-        +last() uint32
-        +next_above(tick) uint32
-        +next_below(tick) uint32
-    }
-
-    class Level {
-        +IndexFifo fifo
-        +Quantity agg
-        +uint32 count
-    }
-
-    class IndexFifo {
-        +uint32 head
-        +uint32 tail
-        +push_back(pool, slot)
-        +unlink(pool, slot)
-    }
-
-    class SlotPool~FastOrder~ {
-        -vector~FastOrder~ slots_
-        -uint32 free_head_
-        +acquire() uint32
-        +release(slot)
-    }
-
-    class FastOrder {
-        +OrderId id
-        +Price price
-        +Quantity qty
-        +uint32 prev
-        +uint32 next
-        +uint32 tick
-        +Side side
-    }
-
-    class IdIndex {
-        -vector~Cell~ table_
-        +insert(id, slot)
-        +find(id) uint32
-        +erase(id) bool
-    }
-
-    class Event {
-        +EventType type
-        +Side side
-        +RejectReason reason
-        +OrderId id
-        +OrderId maker_id
-        +Price price
-        +Quantity qty
-    }
-
-    class EventSink {
-        <<concept>>
-        +accepts(Event)
-    }
-
-    class OptionSeries {
-        +uint32 underlying_id
-        +uint32 expiry
-        +Price strike
-        +OptionRight right
-        +ExerciseStyle style
-    }
-
-    Book~Sink~ <|.. FastBook~Sink~ : implements
-    Book~Sink~ <|.. NaiveBook~Sink~ : implements
-    FastBook~Sink~ *-- "2 x num_ticks" Level : flat array, indexed by tick
-    FastBook~Sink~ *-- "2" TieredBitmap : occupancy, O(1) best price
-    FastBook~Sink~ *-- "1" SlotPool~FastOrder~ : all orders, pre-allocated
-    FastBook~Sink~ *-- "1" IdIndex : id to slot, O(1)
-    FastBook~Sink~ --> "1" OptionSeries : trades
-    Level *-- "1" IndexFifo : price-time queue
-    IndexFifo ..> FastOrder : links by u32 slot index
-    SlotPool~FastOrder~ o-- "capacity" FastOrder : owns
-    FastBook~Sink~ ..> Event : emits
-    NaiveBook~Sink~ ..> Event : emits
-    Event ..> EventSink : delivered to
-```
-
-The composition is the design argument: `Level` holds only a head/tail pair, the FIFO's links
-live inside `FastOrder` in the pool, and the bitmap answers "best price" without either a tree
-or a cursor to keep coherent.
-
-| Component | Reference engine | Optimised engine |
+| | `MapBook` (baseline) | `FastBook` |
 |---|---|---|
-| Price levels | Sorted `std::vector`, `lower_bound` | Flat array indexed by tick offset |
-| Best bid / ask | Vector front/back | Three-tier bitmap, ≤3 find-first-set ops |
-| FIFO at a level | `std::list<Order>` | Intrusive doubly-linked list, u32 slot indices |
-| Id lookup | Linear scan (no index at all) | Flat open addressing, backward-shift deletion |
-| Order storage | Per-order list allocation | Pre-allocated pool, free list through `next` |
-| Cancel | O(N) scan | **O(1)**, no loop in the code path |
+| Price levels | `std::map`, one node per level | Flat array indexed by tick offset |
+| Best bid / ask | First or last map node | Three-tier bitmap, at most three bit scans |
+| Queue at a level | `std::list`, one node per order | Intrusive list of 32-bit pool indices |
+| Order storage | Default allocator | Pre-allocated pool of 32-byte slots |
+| Id lookup | `std::unordered_map` | Open addressing, backward-shift deletion |
+| Allocation per operation | Up to three | None |
+| Cancel | O(1) expected | O(1) expected, no loop over orders |
 
-Neither engine contains a map or a heap; the optimised one also never allocates after
-construction. The measured difference (see Results) is allocation, pointer chasing and cache
-behaviour — exactly the constant factors the design targets. Detail in
-[ARCHITECTURE.md](ARCHITECTURE.md).
-
----
-
-## Testing
-
-Three layers, each its own executable so a failure names its layer — plus a dependency-free
-runner that packages all three:
-
-| Layer | Executable | What it establishes |
-|---|---|---|
-| Unit | `ob_test_basic` | Value types, bitmap and id-index components, and the full scenario set (every order type, every modify semantic, every reject reason) on **both** engines |
-| Property | `ob_test_properties` | Five invariants after *every* operation over seeded random sequences; deterministic replay; the zero-allocation proof |
-| Differential | `ob_test_differential` | Whole event streams value-identical between engines, state cross-checked at checkpoints |
-| All of the above | `ob_test_standalone` | Same harness with no framework — `g++ -I include tests/standalone_runner.cpp` is the entire build |
-
-```bash
-ctest --test-dir build --output-on-failure          # everything
-ctest --test-dir build -R differential              # one layer
-./build/tests/ob_test_properties "[slow]"           # 10,000-sequence run
-./build/tests/ob_test_differential "[slow]"         # 1,000,000-op run
-```
-
-The differential layer is the one that matters: it is what licenses any claim that the
-optimised engine is correct across input space, rather than on the cases someone thought to
-write down. **Current state:** all layers green — 10,000 property sequences × both engines and
-a 1,000,000-operation differential run pass locally (36 s, `-O2`), repeated clean under
-`_GLIBCXX_DEBUG` hardening; CI repeats the suite under ASan/UBSan on every push.
-
----
+The design is built around cancellation: most orders on a real exchange are cancelled, not
+filled, so cancel is the operation the structures are chosen for. ARCHITECTURE.md describes
+each component and DECISIONS.md records why it was chosen.
 
 ## Limitations
 
-Stated deliberately rather than left for a reader to find. Each is a scope decision, and each
-is defensible.
+- **One real day, six symbols.** The ITCH replay has been run on one NASDAQ sample day.
+  It checks executions of displayed orders in continuous trading; auction crosses and
+  hidden orders are counted, not checked. Why 1.1% of executions were not first in line
+  in feed order is explained by an inference, though the pattern itself is measured.
+- **Benchmarks are from one laptop that was in use.** The Linux numbers are from WSL2, a
+  virtual machine. Nothing was measured on bare-metal Linux or on an isolated core, and
+  the hardware counters have not produced a result.
+- **One instrument per book.** A venue would hold one book per series behind a router; the
+  router is not here. The instrument is a European option series and the matching code never
+  reads it ([DECISIONS.md 009](DECISIONS.md)).
+- **The book is single-threaded.** The pipeline moves decoding and publishing to other
+  threads; matching stays on one.
+- **A halt is all or nothing.** Halted rejects every new order. There is no auction, no
+  quotation-only period, and reopening just resumes.
+- **Bounded price range.** Levels cover `[base, base + num_ticks)`, at most 262,144 ticks.
+  Orders outside it are rejected (`PriceOutOfRange`).
+- **Fixed capacity.** The pool is sized at construction. A full book rejects new limit orders
+  (`CapacityExhausted`); IOC, FOK and market orders still match.
+- **The event log only grows.** Rebuild replays it from the start; there are no snapshots.
+- **Order id 0 is reserved** and rejected (`InvalidId`).
 
-- **Single instrument per book.** A venue quoting an option chain instantiates one (cheap) book
-  per series; a symbol-indexed router sits above, out of scope.
-- **Single threaded.** No concurrency control; the engine assumes exactly one writer. A
-  matching engine core is conventionally single-threaded because the sequencing *is* the
-  product — price-time priority requires a total order over events.
-- **Bounded price range.** The level array covers `[base, base + num_ticks)`, up to 262,144
-  ticks. Orders outside are rejected explicitly (`PriceOutOfRange`).
-- **Fixed pool capacity.** Set at construction; a full book rejects new limit orders
-  (`CapacityExhausted`) rather than growing. IOC/FOK/market still match when full.
-- **OrderId 0 is reserved** as the id-index empty marker; submitting it is rejected
-  (`InvalidId`).
-- **No self-trade prevention yet.** Needs an owner field on orders and a policy choice; tracked
-  in DECISIONS.md's rejected-for-now list.
-- **No persistence or crash recovery.**
+## Next
 
----
-
-## What I would do next
-
-- **Run the counters on bare metal.** `ob_bench --counters` is written and correct — it reads
-  cycles, instructions and cache misses through `perf_event_open` and brackets only the
-  measured region. It cannot run here: WSL2's hypervisor does not expose the PMU, which the
-  tool proves rather than assumes by falling back to a software event. One Linux boot turns
-  the cache explanation from a controlled inference into a measured miss rate.
-- **Sweep the cancel ratio** 0.5 → 0.99 (`--cancel-ratio` already exists). The depth sweep
-  showed the gap widening with book size; this shows it widening with cancel dominance, which
-  is the same argument from the other direction.
-- **A taker-terminal event** (`Done`/`Filled`) so fully-consumed IOC/market orders don't end
-  silently — listed as an open question in DECISIONS.md.
-- **Self-trade prevention** once orders grow an owner field, with the policy matrix documented
-  before the code, per the house rule.
-- **Pin the thread and fix the clocks.** Every figure here carries laptop variance; p50 and p99
-  are stable across seeds but the deep tail is the scheduler's. Pinned, frequency-locked runs
-  would make p99.9 worth quoting.
-
----
+1. Run `scripts/bare_metal.sh` on a Linux machine with isolated cores, for latency without
+   the laptop's noise and for the first hardware-counter numbers.
+2. Reduce the cost of the id index on adds (RESULTS.md, capacity sweep).
+3. Find out why a ring hop costs 0.4–0.7 µs here, and try batching.
+4. Replay more ITCH days and symbols, and rank each level by order reference for every
+   execution, not only for the exceptions.
+5. An opening auction, so a halt can end the way an exchange ends one.
 
 ## References
 
