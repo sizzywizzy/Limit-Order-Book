@@ -2,21 +2,26 @@
 """Turn raw ob_bench latency samples into percentile tables, figures, and the
 dashboard's data payload.
 
-Every figure in RESULTS.md and every number in docs/dashboard.html is
-regenerated from CSV by this script. Nothing is hand-made, so a stale plot or
-a stale dashboard is impossible and a reviewer can rerun it.
+The tables and figures in RESULTS.md and the numbers in docs/dashboard.html
+are all written by this script from the same CSVs.
 
 Input contract (written by bench/bench_main.cpp, long format, one row per
 measured operation):
 
     engine,operation,latency_ns,seed
-    naive,cancel,412,1
-    fast,cancel,38,1
+    map,cancel,412,1
+    fast,cancel,138,1
 
 `seed` is optional: when absent, each input file counts as one run. Pass every
-run's CSV at once to get run-to-run spread —
+run's CSV at once to get run-to-run spread and the paired speedup table —
 
-    python3 scripts/plot.py data/fast_s*.csv data/naive_s*.csv --outdir docs/figures
+    python3 scripts/plot.py data/*_s*.csv --outdir docs/figures
+
+Speedup is the baseline engine divided by `fast`, per percentile, computed
+separately for each seed (both engines process the identical operation stream
+for a given seed) and summarised as the median and range across seeds. The
+baseline is `map` when present (the std::map book, DECISIONS.md 011), else
+`naive`.
 
 Aggregation deliberately happens here and not in C++, so the raw sample set
 stays on disk and any statistic can be recomputed without rerunning the
@@ -27,6 +32,8 @@ Outputs, into the directory given by --outdir:
     latency_percentiles.csv   the table, machine readable
     latency_percentiles.md    the same table as markdown, to paste into
                               RESULTS.md
+    latency_speedup.csv       baseline / fast per operation and percentile,
+    latency_speedup.md        paired by seed, with the range across seeds
     latency_percentiles.png   p50/p99/p99.9 by operation, engines side by side
     latency_tail.png          complementary CDF per operation, log-log
     dashboard_data.json       percentiles + spread + tail curves for
@@ -59,9 +66,29 @@ DASHBOARD_PERCENTILES = {
     "p9999": 99.99,
 }
 
-# Engines in a fixed order so every figure and table reads the same way, and so
-# the baseline is always the left-hand bar.
-ENGINE_ORDER = ["naive", "reference", "fast", "optimised"]
+# Engines in a fixed order so every figure and table reads the same way: the
+# oracle, then the baseline, then the engine under test.
+ENGINE_ORDER = ["naive", "reference", "map", "fast", "optimised"]
+
+# What speedups are quoted against, first match wins, and the engine they
+# are quoted for.
+BASELINE_PREFERENCE = ["map", "naive", "reference"]
+TARGET_ENGINE = "fast"
+SPEEDUP_PERCENTILES = [("p50", 50.0), ("p99", 99.0), ("p99.9", 99.9)]
+
+# One colour and one marker per engine, fixed, so an engine looks the same in
+# every figure whichever others are plotted with it. The three colours are
+# separable pairwise under protan/deutan/tritan simulation on a white surface;
+# the markers carry identity where colour cannot.
+ENGINE_STYLE = {
+    "naive": {"color": "#c07c10", "marker": "s"},
+    "map": {"color": "#c2417c", "marker": "^"},
+    "fast": {"color": "#2a72d8", "marker": "o"},
+}
+
+
+def engine_style(engine: str) -> dict:
+    return ENGINE_STYLE.get(str(engine).lower(), {})
 
 # Operation order for the dashboard: the cancel path first, because it is the
 # one the engine is designed around.
@@ -119,7 +146,12 @@ def load(csv_paths: list[Path]):
         if not csv_path.is_file():
             sys.exit(f"no such file: {csv_path}")
 
-        df = pd.read_csv(csv_path)
+        # Categorical labels: a run set is tens of millions of rows, and
+        # three low-cardinality string columns at object width is most of the
+        # memory.
+        df = pd.read_csv(
+            csv_path, dtype={"engine": "category", "operation": "category"}
+        )
 
         missing = REQUIRED_COLUMNS - set(df.columns)
         if missing:
@@ -136,7 +168,7 @@ def load(csv_paths: list[Path]):
         # One "run" per seed when the column is there, else per input file —
         # so spread is never inferred from a filename convention.
         if "seed" in df.columns:
-            df["run"] = df["seed"].astype(str)
+            df["run"] = df["seed"].astype("category").cat.rename_categories(str)
         else:
             df["run"] = csv_path.stem
 
@@ -153,7 +185,28 @@ def load(csv_paths: list[Path]):
 
         frames.append(df)
 
-    return pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
+    df = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
+    # Concatenating categoricals with different category sets falls back to
+    # object; restore them once, here.
+    for col in ("engine", "operation", "run"):
+        df[col] = df[col].astype(str).astype("category")
+    return df
+
+
+def split_samples(df) -> dict:
+    """{(engine, operation, run): latency array}, built in one pass."""
+    out = {}
+    grouped = df.groupby(["engine", "operation", "run"], observed=True, sort=False)
+    for (engine, operation, run), group in grouped:
+        out[(str(engine), str(operation), str(run))] = group["latency_ns"].to_numpy()
+    return out
+
+
+def pick_baseline(engines: list[str]) -> str | None:
+    for name in BASELINE_PREFERENCE:
+        if name in engines and name != TARGET_ENGINE:
+            return name
+    return None
 
 
 def engine_sort_key(engine: str) -> tuple[int, str]:
@@ -175,7 +228,8 @@ def summarise(df):
     import pandas as pd
 
     rows = []
-    for (operation, engine), group in df.groupby(["operation", "engine"], sort=False):
+    grouped = df.groupby(["operation", "engine"], observed=True, sort=False)
+    for (operation, engine), group in grouped:
         samples = group["latency_ns"].to_numpy()
         row = {
             "operation": operation,
@@ -191,10 +245,11 @@ def summarise(df):
         rows.append(row)
 
     summary = pd.DataFrame(rows)
+    summary["_op_key"] = summary["operation"].map(operation_sort_key)
     summary["_engine_key"] = summary["engine"].map(engine_sort_key)
     summary = (
-        summary.sort_values(["operation", "_engine_key"])
-        .drop(columns="_engine_key")
+        summary.sort_values(["_op_key", "_engine_key"])
+        .drop(columns=["_op_key", "_engine_key"])
         .reset_index(drop=True)
     )
     return summary
@@ -235,9 +290,84 @@ def median_run_frame(df, payload):
     """
     keep = None
     for engine, run in payload["median_run"].items():
-        mask = (df["engine"].astype(str) == engine) & (df["run"].astype(str) == run)
+        mask = (df["engine"] == engine) & (df["run"] == run)
         keep = mask if keep is None else (keep | mask)
     return df[keep] if keep is not None else df
+
+
+def speedup_rows(samples: dict, baseline: str, operations: list[str]) -> list[dict]:
+    """Baseline / fast per operation and percentile, paired by run.
+
+    Each ratio is taken within one run label (seed), where both engines
+    processed the same operation stream, and the ratios are then summarised
+    across runs. Dividing one engine's median run by the other's would compare
+    different streams.
+    """
+    import statistics
+
+    import numpy as np
+
+    rows = []
+    for op in operations:
+        runs = sorted(
+            {r for (e, o, r) in samples if e == baseline and o == op}
+            & {r for (e, o, r) in samples if e == TARGET_ENGINE and o == op}
+        )
+        if not runs:
+            continue
+        for label, q in SPEEDUP_PERCENTILES:
+            base = [float(np.percentile(samples[(baseline, op, r)], q, method="lower"))
+                    for r in runs]
+            fast = [float(np.percentile(samples[(TARGET_ENGINE, op, r)], q, method="lower"))
+                    for r in runs]
+            ratios = [b / f for b, f in zip(base, fast) if f > 0]
+            if not ratios:
+                continue
+            rows.append({
+                "operation": op,
+                "percentile": label,
+                "runs": len(ratios),
+                "baseline_ns": statistics.median(base),
+                "fast_ns": statistics.median(fast),
+                "speedup": statistics.median(ratios),
+                "speedup_min": min(ratios),
+                "speedup_max": max(ratios),
+            })
+    return rows
+
+
+def write_speedup(rows: list[dict], baseline: str, outdir: Path) -> None:
+    import csv
+
+    csv_out = outdir / "latency_speedup.csv"
+    with csv_out.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["baseline"] + list(rows[0].keys()))
+        w.writeheader()
+        for r in rows:
+            w.writerow({"baseline": baseline, **r})
+    print(f"wrote {csv_out}")
+
+    runs = rows[0]["runs"]
+    lines = [
+        f"| Operation | Percentile | {baseline} | fast | Speedup | Range across seeds |",
+        "|---|---|---|---|---|---|",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r['operation']} | {r['percentile']} | {r['baseline_ns']:,.0f} | "
+            f"{r['fast_ns']:,.0f} | {r['speedup']:.2f}× | "
+            f"{r['speedup_min']:.2f}×–{r['speedup_max']:.2f}× |"
+        )
+    lines.append("")
+    lines.append(
+        f"Speedup is `{baseline}` ÷ `fast`, taken per seed and summarised as the "
+        f"median of {runs} seed(s); the nanosecond columns are per-seed medians. "
+        "Below 1.00× the baseline is faster. Generated by `scripts/plot.py`; do "
+        "not edit by hand."
+    )
+    md_out = outdir / "latency_speedup.md"
+    md_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"wrote {md_out}")
 
 
 def _percentiles_of(samples) -> dict:
@@ -272,42 +402,44 @@ def _ccdf_points(samples, per_decade: int = 14) -> list[list[float]]:
     return [[int(ordered[k - 1]), float(k / n)] for k in ranks]
 
 
-def dashboard_payload(df) -> dict:
+def dashboard_payload(samples: dict) -> dict:
     """Percentiles, run-to-run spread and tail curves, keyed engine→operation.
 
     The reported run is the *median* run by p50 on the reference operation
     (cancel where present), so no single lucky run can be presented as the
     result — the same median-of-runs rule RESULTS.md states.
     """
-    engines = sorted(set(df["engine"].astype(str)), key=engine_sort_key)
-    operations = sorted(set(df["operation"].astype(str)), key=operation_sort_key)
+    import numpy as np
+
+    engines = sorted({e for (e, _, _) in samples}, key=engine_sort_key)
+    operations = sorted({o for (_, o, _) in samples}, key=operation_sort_key)
     reference_op = "cancel" if "cancel" in operations else operations[0]
+    baseline = pick_baseline(engines)
 
     payload = {
         "ops": operations,
         "engines": engines,
+        "baseline": baseline,
         "reference_op": reference_op,
         "median_run": {},
         "runs": {},
         "percentiles": {},
         "ccdf": {},
+        "speedup": (
+            speedup_rows(samples, baseline, operations)
+            if baseline and TARGET_ENGINE in engines else []
+        ),
     }
 
     for engine in engines:
-        eng_df = df[df["engine"].astype(str) == engine]
-        runs = sorted(set(eng_df["run"].astype(str)))
+        runs = sorted({r for (e, _, r) in samples if e == engine})
         payload["runs"][engine] = runs
 
         # Median run by p50 on the reference operation.
-        import numpy as np
-
         scored = []
         for run in runs:
-            s = eng_df[
-                (eng_df["run"].astype(str) == run)
-                & (eng_df["operation"].astype(str) == reference_op)
-            ]["latency_ns"].to_numpy()
-            if s.size:
+            s = samples.get((engine, reference_op, run))
+            if s is not None and s.size:
                 scored.append((float(np.percentile(s, 50, method="lower")), run))
         scored.sort()
         median_run = scored[len(scored) // 2][1] if scored else runs[0]
@@ -316,39 +448,31 @@ def dashboard_payload(df) -> dict:
         payload["percentiles"][engine] = {}
         payload["ccdf"][engine] = {}
         for op in operations:
-            op_df = eng_df[eng_df["operation"].astype(str) == op]
-            if op_df.empty:
+            per_run = {
+                run: _percentiles_of(samples[(engine, op, run)])
+                for run in runs
+                if (engine, op, run) in samples and samples[(engine, op, run)].size
+            }
+            if not per_run:
                 continue
 
-            per_run = {}
-            for run in runs:
-                s = op_df[op_df["run"].astype(str) == run]["latency_ns"].to_numpy()
-                if s.size:
-                    per_run[run] = _percentiles_of(s)
-
-            reported = per_run.get(median_run) or _percentiles_of(
-                op_df["latency_ns"].to_numpy()
-            )
+            reported_run = median_run if median_run in per_run else next(iter(per_run))
             spread = {
                 key: [
                     min(v[key] for v in per_run.values()),
                     max(v[key] for v in per_run.values()),
                 ]
                 for key in ("p50", "p99", "p999")
-            } if per_run else {}
+            }
 
             payload["percentiles"][engine][op] = {
-                "median": reported,
+                "median": per_run[reported_run],
                 "range": spread,
                 "runs": len(per_run),
             }
-
-            tail_samples = (
-                op_df[op_df["run"].astype(str) == median_run]["latency_ns"].to_numpy()
-                if median_run in per_run
-                else op_df["latency_ns"].to_numpy()
+            payload["ccdf"][engine][op] = _ccdf_points(
+                samples[(engine, op, reported_run)]
             )
-            payload["ccdf"][engine][op] = _ccdf_points(tail_samples)
 
     return payload
 
@@ -383,7 +507,8 @@ def plot_percentiles(summary, path: Path, title_suffix: str) -> None:
                     (summary["operation"] == op) & (summary["engine"] == engine)
                 ]
                 values.append(float(match[col].iloc[0]) if not match.empty else np.nan)
-            ax.bar(x + i * width - 0.4 + width / 2, values, width, label=str(engine))
+            ax.bar(x + i * width - 0.4 + width / 2, values, width * 0.92,
+                   label=str(engine), color=engine_style(engine).get("color"))
 
         ax.set_title(col.replace("_", "."))
         ax.set_xticks(x)
@@ -394,7 +519,9 @@ def plot_percentiles(summary, path: Path, title_suffix: str) -> None:
         ax.grid(axis="y", alpha=0.3, which="both")
 
     axes[0].set_ylabel("latency (ns, log scale)")
-    axes[-1].legend()
+    # Outside the plot area: inside, it sits on top of the tallest bars.
+    handles, labels = axes[-1].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper right", ncol=len(labels), frameon=False)
 
     title = "Latency percentiles by operation"
     if title_suffix:
@@ -436,7 +563,8 @@ def plot_tail(df, path: Path, title_suffix: str) -> None:
             samples = np.sort(samples)
             # Fraction of samples strictly slower than each value.
             ccdf = 1.0 - np.arange(samples.size) / samples.size
-            ax.plot(samples, ccdf, label=str(engine), linewidth=1.4)
+            ax.plot(samples, ccdf, label=str(engine), linewidth=1.4,
+                    color=engine_style(engine).get("color"))
 
         ax.set_title(str(op))
         ax.set_xscale("log")
@@ -463,7 +591,8 @@ def main(argv: list[str]) -> int:
     outdir = args.outdir or args.csv[0].parent
     outdir.mkdir(parents=True, exist_ok=True)
 
-    payload = dashboard_payload(df)
+    samples = split_samples(df)
+    payload = dashboard_payload(samples)
     payload["sources"] = sorted(p.name for p in args.csv)
 
     # Table and figures describe the median run, matching the dashboard.
@@ -473,11 +602,19 @@ def main(argv: list[str]) -> int:
     if multi_run:
         picks = ", ".join(f"{e} = {r}" for e, r in payload["median_run"].items())
         print(f"median run per engine ({payload['reference_op']} p50): {picks}")
+    counts = sorted(set(runs_per_engine.values()))
+    of_runs = (
+        f"{counts[0]} runs each"
+        if len(counts) == 1
+        else ", ".join(f"{e}: {n} runs" for e, n in runs_per_engine.items())
+    )
     note = (
         "All figures nanoseconds per operation, from each engine's median run by "
         f"`{payload['reference_op']}` p50 "
         f"({', '.join(f'{e}: run {r}' for e, r in payload['median_run'].items())}) "
-        f"of {runs_per_engine}. Generated by `scripts/plot.py`; do not edit by hand."
+        f"of {of_runs}. The rows of different engines can come from different "
+        "runs; for a like-for-like ratio use `latency_speedup.md`. "
+        "Generated by `scripts/plot.py`; do not edit by hand."
         if multi_run else ""
     )
 
@@ -489,6 +626,9 @@ def main(argv: list[str]) -> int:
     write_markdown(summary, md_out, note)
     print(f"wrote {csv_out}")
     print(f"wrote {md_out}")
+
+    if payload["speedup"]:
+        write_speedup(payload["speedup"], payload["baseline"], outdir)
 
     if not args.no_dashboard_data:
         data_out = outdir / "dashboard_data.json"
@@ -514,6 +654,13 @@ def main(argv: list[str]) -> int:
 
     print()
     print(summary.to_string(index=False))
+    if payload["speedup"]:
+        print()
+        print(f"speedup, {payload['baseline']} / {TARGET_ENGINE}, paired by run:")
+        for r in payload["speedup"]:
+            print(f"  {r['operation']:15s} {r['percentile']:6s} "
+                  f"{r['speedup']:5.2f}x  ({r['speedup_min']:.2f}-{r['speedup_max']:.2f}, "
+                  f"{r['runs']} run(s))")
     return 0
 
 

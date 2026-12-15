@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Build docs/dashboard.html from the template plus real recorded data.
 
-The dashboard is generated, never hand-edited — the same rule the figures
-follow, so it cannot drift from RESULTS.md after an optimisation pass. The
-page is self-contained by design (it has to open from a file:// path and
-publish as a standalone artifact, neither of which can fetch a sibling JSON),
-so the data is injected at build time rather than loaded at runtime.
+The dashboard is generated from the same data as the figures in RESULTS.md.
+The page is self-contained (it has to open from a file:// path and publish as
+a standalone artifact, neither of which can fetch a sibling JSON), so the data
+is injected at build time rather than loaded at runtime.
 
 Inputs:
     docs/dashboard.template.html   the page, with __BENCH__ / __REPLAY__ /
@@ -16,12 +15,9 @@ Inputs:
 
 Full pipeline, from a clean build:
 
-    for s in 1 2 3 4 5; do
-      ./build/bench/ob_bench --engine=fast  --orders=2000000 --seed=$s --out=data/fast_s$s.csv
-      ./build/bench/ob_bench --engine=naive --orders=300000  --seed=$s --out=data/naive_s$s.csv
-    done
+    scripts/run_bench.sh ./build/bench/ob_bench data
     ./build/bench/ob_bench --replay-out=data/replay.json --replay-ops=2600 --seed=42
-    python3 scripts/plot.py data/*.csv --outdir docs/figures
+    python3 scripts/plot.py data/*_s*.csv --outdir docs/figures
     python3 scripts/build_dashboard.py --data docs/figures/dashboard_data.json \\
                                        --replay data/replay.json
 
@@ -44,7 +40,9 @@ REPO = Path(__file__).resolve().parent.parent
 # partial data file fails the build loudly instead of producing a page with
 # blank charts.
 REQUIRED_OPS = ["cancel", "add_passive", "add_aggressive", "reduce"]
-REQUIRED_ENGINES = ["fast", "naive"]
+# The page compares `fast` with whichever engine the data names as the
+# baseline (scripts/plot.py: `map` when present, else `naive`).
+TARGET_ENGINE = "fast"
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -73,16 +71,19 @@ def read_json(path: Path, what: str) -> dict:
 
 
 def validate(bench: dict, replay: dict) -> None:
-    for engine in REQUIRED_ENGINES:
+    baseline = bench.get("baseline") or "naive"
+    required_engines = [TARGET_ENGINE, baseline]
+    for engine in required_engines:
         if engine not in bench.get("percentiles", {}):
-            sys.exit(f"dashboard data has no '{engine}' engine — run both engines")
+            sys.exit(f"dashboard data has no '{engine}' engine — run "
+                     f"{' and '.join(required_engines)}")
         for op in REQUIRED_OPS:
             if op not in bench["percentiles"][engine]:
                 sys.exit(f"dashboard data has no '{op}' samples for '{engine}'")
 
     single = [
         f"{e}"
-        for e in REQUIRED_ENGINES
+        for e in required_engines
         if bench["percentiles"][e][REQUIRED_OPS[0]].get("runs", 0) < 2
     ]
     if single:
