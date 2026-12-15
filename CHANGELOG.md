@@ -8,7 +8,7 @@ The version is defined in `include/ob/version.hpp`. A release is a git tag `vX.Y
 commit where that header says the same thing; the release workflow refuses a tag that
 does not match.
 
-## 0.2.0 (not yet tagged)
+## 0.2.0 (2026-12-15)
 
 Changed, and breaking for anything that reads the event stream:
 
