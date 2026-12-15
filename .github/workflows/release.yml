@@ -1,0 +1,45 @@
+name: release
+
+# Pushing a tag vX.Y.Z publishes a GitHub release for it, but only if the tag
+# matches include/ob/version.hpp and the tagged commit builds and passes its
+# tests. The release notes are that version's section of CHANGELOG.md.
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag must match include/ob/version.hpp
+        run: |
+          header="$(sed -n 's/^#define OB_VERSION_STRING "\(.*\)"/\1/p' include/ob/version.hpp)"
+          tag="${GITHUB_REF_NAME#v}"
+          echo "tag $tag, header $header"
+          test "$tag" = "$header"
+
+      - name: Build and test
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DOB_WERROR=ON
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            /^## / { on = index($0, "## " v) == 1 }
+            on && !/^## / { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md
