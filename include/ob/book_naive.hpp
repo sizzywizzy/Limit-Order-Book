@@ -14,9 +14,11 @@
 #include "ob/order.hpp"
 #include "ob/types.hpp"
 
-// The reference engine — the correctness oracle and performance baseline
-// (DECISIONS.md 002). Deliberately obvious and deliberately slow; it is never
-// deleted, because it is what licenses every claim made about FastBook.
+// The reference engine: the correctness oracle (DECISIONS.md 002). It is
+// deliberately obvious and deliberately slow, and FastBook is tested against
+// it. It is not the performance baseline: its id lookup is a linear scan, so
+// a speedup measured against it says little. The baseline is the std::map
+// book in baseline/book_map.hpp (DECISIONS.md 011).
 //
 // Deliberately obvious does not require std::map (DECISIONS.md 010): each
 // side is a std::vector of levels kept sorted by price, searched and spliced
@@ -36,8 +38,8 @@ public:
     NaiveBook(Price base_price, std::size_t num_ticks, std::size_t capacity)
         : NaiveBook(OptionSeries{}, base_price, num_ticks, capacity) {}
 
-    NaiveBook(const OptionSeries& series, Price base_price,
-              std::size_t num_ticks, std::size_t capacity)
+    NaiveBook(const OptionSeries& series, Price base_price, std::size_t num_ticks,
+              std::size_t capacity)
         : base_(base_price),
           num_ticks_(num_ticks),
           capacity_(capacity),
@@ -48,8 +50,12 @@ public:
 
     // ---- commands ---------------------------------------------------------
 
-    void submit(OrderId id, Side side, OrderType type, Price price,
-                Quantity qty) {
+    void submit(OrderId id, Side side, OrderType type, Price price, Quantity qty,
+                OwnerId owner = 0) {
+        if (state_ == TradingState::Halted) {
+            sink_(Event::rejected(id, side, RejectReason::Halted, price, qty));
+            return;
+        }
         if (id == 0) {
             sink_(Event::rejected(id, side, RejectReason::InvalidId, price, qty));
             return;
@@ -73,20 +79,23 @@ public:
 
         const Price limit =
             type == OrderType::Market
-                ? (side == Side::Buy
-                       ? base_ + static_cast<Price>(num_ticks_) - 1
-                       : base_)
+                ? (side == Side::Buy ? base_ + static_cast<Price>(num_ticks_) - 1 : base_)
                 : price;
 
-        if (type == OrderType::FOK && crossable_quantity(side, limit, qty) < qty) {
+        if (type == OrderType::FOK && fillable_quantity(side, limit, qty, owner) < qty) {
             sink_(Event::rejected(id, side, RejectReason::FokUnfillable, price, qty));
             return;
         }
 
-        const Quantity remaining = match(id, side, limit, qty);
-        if (remaining > 0 && type == OrderType::Limit) {
-            rest(id, side, price, remaining);
+        const Matched m = match(id, side, limit, qty, owner);
+        if (m.remaining > 0 && type == OrderType::Limit && !m.self_trade) {
+            rest(id, side, price, m.remaining, owner);
+            return;
         }
+        sink_(Event::done(id, side, price, m.remaining,
+                          m.remaining == 0 ? EndReason::Filled
+                          : m.self_trade   ? EndReason::SelfTrade
+                                           : EndReason::Expired));
     }
 
     void cancel(OrderId id) {
@@ -102,8 +111,8 @@ public:
     void modify(OrderId id, Price new_price, Quantity new_qty) {
         const Loc loc = locate(id);
         if (!loc.found) {
-            sink_(Event::rejected(id, Side::Buy, RejectReason::UnknownOrder,
-                                  new_price, new_qty));
+            sink_(Event::rejected(id, Side::Buy, RejectReason::UnknownOrder, new_price,
+                                  new_qty));
             return;
         }
         if (new_qty == 0) {
@@ -118,11 +127,31 @@ public:
             sink_(Event::reduced(id, loc.side, loc.it->price, new_qty));
             return;
         }
+        if (state_ == TradingState::Halted) {
+            sink_(Event::rejected(id, loc.it->side, RejectReason::Halted, new_price,
+                                  new_qty));
+            return;
+        }
         const Side side = loc.it->side;
+        const OwnerId owner = loc.it->owner;
         sink_(Event::cancelled(id, side, loc.it->price, loc.it->qty));
         remove_at(loc);
-        submit(id, side, OrderType::Limit, new_price, new_qty);
+        submit(id, side, OrderType::Limit, new_price, new_qty, owner);
     }
+
+    // ---- state and policy -------------------------------------------------
+
+    void set_state(TradingState s) {
+        if (s == state_) {
+            return;
+        }
+        state_ = s;
+        sink_(Event::state_changed(s));
+    }
+    [[nodiscard]] TradingState state() const noexcept { return state_; }
+
+    void set_stp_policy(StpPolicy p) noexcept { stp_ = p; }
+    [[nodiscard]] StpPolicy stp_policy() const noexcept { return stp_; }
 
     // ---- queries ----------------------------------------------------------
 
@@ -158,18 +187,26 @@ public:
 
     [[nodiscard]] std::size_t order_count() const noexcept { return live_; }
 
+    // The order the next opposite taker would trade with first.
+    [[nodiscard]] std::optional<OrderId> front_order(Side side) const noexcept {
+        const auto& levels = side_of(side);
+        if (levels.empty()) {
+            return std::nullopt;
+        }
+        const NaiveLevel& best = side == Side::Buy ? levels.back() : levels.front();
+        return best.fifo.front().id;
+    }
+
     std::size_t snapshot(Side side, std::span<LevelView> out) const noexcept {
         const auto& levels = side_of(side);
         std::size_t n = 0;
         if (side == Side::Buy) {
-            for (auto it = levels.rbegin(); it != levels.rend() && n < out.size();
-                 ++it) {
+            for (auto it = levels.rbegin(); it != levels.rend() && n < out.size(); ++it) {
                 out[n++] = LevelView{it->price, it->agg,
                                      static_cast<std::uint32_t>(it->fifo.size())};
             }
         } else {
-            for (auto it = levels.begin(); it != levels.end() && n < out.size();
-                 ++it) {
+            for (auto it = levels.begin(); it != levels.end() && n < out.size(); ++it) {
                 out[n++] = LevelView{it->price, it->agg,
                                      static_cast<std::uint32_t>(it->fifo.size())};
             }
@@ -254,15 +291,12 @@ private:
 
     static typename Levels::const_iterator find_level(const Levels& levels,
                                                       Price price) noexcept {
-        return std::lower_bound(
-            levels.begin(), levels.end(), price,
-            [](const NaiveLevel& l, Price p) { return l.price < p; });
+        return std::lower_bound(levels.begin(), levels.end(), price,
+                                [](const NaiveLevel& l, Price p) { return l.price < p; });
     }
-    static typename Levels::iterator find_level(Levels& levels,
-                                                Price price) noexcept {
-        return std::lower_bound(
-            levels.begin(), levels.end(), price,
-            [](const NaiveLevel& l, Price p) { return l.price < p; });
+    static typename Levels::iterator find_level(Levels& levels, Price price) noexcept {
+        return std::lower_bound(levels.begin(), levels.end(), price,
+                                [](const NaiveLevel& l, Price p) { return l.price < p; });
     }
 
     // The linear scan that defines what "id lookup" means. O(live orders).
@@ -271,8 +305,8 @@ private:
         for (const Side side : {Side::Buy, Side::Sell}) {
             Levels& levels = self->side_of(side);
             for (std::size_t li = 0; li < levels.size(); ++li) {
-                for (auto it = levels[li].fifo.begin();
-                     it != levels[li].fifo.end(); ++it) {
+                for (auto it = levels[li].fifo.begin(); it != levels[li].fifo.end();
+                     ++it) {
                     if (it->id == id) {
                         return Loc{true, side, li, it};
                     }
@@ -310,9 +344,46 @@ private:
         return avail;
     }
 
-    Quantity match(OrderId taker, Side side, Price limit, Quantity qty) {
+    // What a fill-or-kill order of `owner` could actually fill: every order
+    // in priority order, minus what self-trade prevention would keep from it.
+    [[nodiscard]] Quantity fillable_quantity(Side side, Price limit, Quantity need,
+                                             OwnerId owner) const noexcept {
+        if (owner == 0) {
+            return crossable_quantity(side, limit, need);
+        }
+        const Levels& levels = side_of(opposite(side));
+        Quantity avail = 0;
+        const std::size_t n = levels.size();
+        for (std::size_t k = 0; k < n; ++k) {
+            const NaiveLevel& level = side == Side::Buy ? levels[k] : levels[n - 1 - k];
+            if (!is_better_or_equal(side, limit, level.price)) {
+                break;
+            }
+            for (const Order& o : level.fifo) {
+                if (o.owner == owner) {
+                    if (stp_ == StpPolicy::CancelNewest) {
+                        return avail;
+                    }
+                    continue;
+                }
+                avail += o.qty;
+                if (avail >= need) {
+                    return avail;
+                }
+            }
+        }
+        return avail;
+    }
+
+    struct Matched {
+        Quantity remaining;
+        bool self_trade;
+    };
+
+    Matched match(OrderId taker, Side side, Price limit, Quantity qty, OwnerId owner) {
         Levels& levels = side_of(opposite(side));
         Quantity remaining = qty;
+        bool self_trade = false;
         while (remaining > 0 && !levels.empty()) {
             // Best opposite level: lowest ask for a buyer, highest bid for a
             // seller.
@@ -324,6 +395,18 @@ private:
             const Price level_price = level.price;
             while (remaining > 0 && !level.fifo.empty()) {
                 Order& maker = level.fifo.front();
+                if (owner != 0 && maker.owner == owner) {
+                    if (stp_ == StpPolicy::CancelNewest) {
+                        self_trade = true;
+                        break;
+                    }
+                    sink_(Event::cancelled(maker.id, maker.side, level_price, maker.qty,
+                                           EndReason::SelfTrade));
+                    level.agg -= maker.qty;
+                    level.fifo.pop_front();
+                    --live_;
+                    continue;
+                }
                 const Quantity fill = remaining < maker.qty ? remaining : maker.qty;
                 maker.qty -= fill;
                 level.agg -= fill;
@@ -337,20 +420,23 @@ private:
             if (level.fifo.empty()) {
                 levels.erase(levels.begin() + static_cast<std::ptrdiff_t>(ix));
             }
+            if (self_trade) {
+                break;
+            }
         }
-        return remaining;
+        return Matched{remaining, self_trade};
     }
 
-    void rest(OrderId id, Side side, Price price, Quantity qty) {
+    void rest(OrderId id, Side side, Price price, Quantity qty, OwnerId owner) {
         Levels& levels = side_of(side);
         auto it = find_level(levels, price);
         if (it == levels.end() || it->price != price) {
             it = levels.insert(it, NaiveLevel{price, 0, {}});
         }
-        it->fifo.push_back(Order{id, side, OrderType::Limit, price, qty});
+        it->fifo.push_back(Order{id, side, OrderType::Limit, price, qty, owner});
         it->agg += qty;
         ++live_;
-        sink_(Event::accepted(id, side, price, qty));
+        sink_(Event::accepted(id, side, price, qty, owner));
     }
 
     void remove_at(const Loc& loc) {
@@ -360,8 +446,7 @@ private:
         level.fifo.erase(loc.it);
         --live_;
         if (level.fifo.empty()) {
-            levels.erase(levels.begin() +
-                         static_cast<std::ptrdiff_t>(loc.level_ix));
+            levels.erase(levels.begin() + static_cast<std::ptrdiff_t>(loc.level_ix));
         }
     }
 
@@ -371,6 +456,8 @@ private:
     OptionSeries series_;
     std::array<Levels, 2> sides_;  // [Buy, Sell], each sorted ascending
     std::size_t live_{0};
+    TradingState state_{TradingState::Open};
+    StpPolicy stp_{StpPolicy::CancelNewest};
     [[no_unique_address]] Sink sink_{};
 };
 

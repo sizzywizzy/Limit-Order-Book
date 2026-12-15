@@ -52,7 +52,8 @@ struct FastOrder {
     std::uint32_t next{npos32};   // `next` doubles as the pool free list
     std::uint32_t tick{0};        // level index — the price, as an offset
     Side side{Side::Buy};
-    std::uint8_t pad_[3]{};
+    std::uint8_t pad_{0};
+    OwnerId owner{0};             // self-trade prevention; fits the old padding
 };
 
 // The packing is a load-bearing claim, so it is checked rather than commented.
@@ -67,8 +68,8 @@ public:
     FastBook(Price base_price, std::size_t num_ticks, std::size_t capacity)
         : FastBook(OptionSeries{}, base_price, num_ticks, capacity) {}
 
-    FastBook(const OptionSeries& series, Price base_price,
-             std::size_t num_ticks, std::size_t capacity)
+    FastBook(const OptionSeries& series, Price base_price, std::size_t num_ticks,
+             std::size_t capacity)
         : base_(base_price),
           num_ticks_(num_ticks),
           series_(series),
@@ -84,8 +85,15 @@ public:
 
     // ---- commands ---------------------------------------------------------
 
-    void submit(OrderId id, Side side, OrderType type, Price price,
-                Quantity qty) {
+    // `owner` is for self-trade prevention; 0 means none (DECISIONS.md 013).
+    // Every call emits, last, exactly one of Rejected, Accepted (the order or
+    // its remainder rests) or Done (it does not) — DECISIONS.md 012.
+    void submit(OrderId id, Side side, OrderType type, Price price, Quantity qty,
+                OwnerId owner = 0) {
+        if (state_ == TradingState::Halted) {
+            sink_(Event::rejected(id, side, RejectReason::Halted, price, qty));
+            return;
+        }
         if (id == 0) {
             sink_(Event::rejected(id, side, RejectReason::InvalidId, price, qty));
             return;
@@ -111,23 +119,29 @@ public:
         // can never rest, so the band edge is only a bound on the sweep.
         const Price limit =
             type == OrderType::Market
-                ? (side == Side::Buy
-                       ? base_ + static_cast<Price>(num_ticks_) - 1
-                       : base_)
+                ? (side == Side::Buy ? base_ + static_cast<Price>(num_ticks_) - 1 : base_)
                 : price;
 
         // FOK must not partially execute, so availability is established
         // before the first fill (ARCHITECTURE.md 4.1).
-        if (type == OrderType::FOK && crossable_quantity(side, limit, qty) < qty) {
+        if (type == OrderType::FOK && fillable_quantity(side, limit, qty, owner) < qty) {
             sink_(Event::rejected(id, side, RejectReason::FokUnfillable, price, qty));
             return;
         }
 
-        const Quantity remaining = match(id, side, limit, qty);
-        if (remaining > 0 && type == OrderType::Limit) {
-            rest(id, side, price, remaining);
+        const Matched m = match(id, side, limit, qty, owner);
+        if (m.remaining > 0 && type == OrderType::Limit && !m.self_trade) {
+            place(id, side, price, m.remaining, owner);
+            sink_(Event::accepted(id, side, price, m.remaining, owner));
+            return;
         }
-        // Market and IOC residuals are discarded; FOK has none by pre-check.
+        // Nothing rests: the order filled, or its remainder is discarded
+        // (market, IOC, or stopped by self-trade prevention). FOK has no
+        // remainder by the pre-check.
+        sink_(Event::done(id, side, price, m.remaining,
+                          m.remaining == 0 ? EndReason::Filled
+                          : m.self_trade   ? EndReason::SelfTrade
+                                           : EndReason::Expired));
     }
 
     void cancel(OrderId id) {
@@ -147,8 +161,8 @@ public:
     void modify(OrderId id, Price new_price, Quantity new_qty) {
         const std::uint32_t i = index_.find(id);
         if (i == npos32) {
-            sink_(Event::rejected(id, Side::Buy, RejectReason::UnknownOrder,
-                                  new_price, new_qty));
+            sink_(Event::rejected(id, Side::Buy, RejectReason::UnknownOrder, new_price,
+                                  new_qty));
             return;
         }
         FastOrder& o = pool_[i];
@@ -165,10 +179,107 @@ public:
             sink_(Event::reduced(id, o.side, resting_price, new_qty));
             return;
         }
+        // What is left is a re-entry, which a halted book does not take. The
+        // order stays where it is (DECISIONS.md 014).
+        if (state_ == TradingState::Halted) {
+            sink_(Event::rejected(id, o.side, RejectReason::Halted, new_price, new_qty));
+            return;
+        }
         const Side side = o.side;
+        const OwnerId owner = o.owner;
         sink_(Event::cancelled(id, side, resting_price, o.qty));
         remove_resting(i);
-        submit(id, side, OrderType::Limit, new_price, new_qty);
+        submit(id, side, OrderType::Limit, new_price, new_qty, owner);
+    }
+
+    // ---- state and policy -------------------------------------------------
+
+    // DECISIONS.md 014. Emits StateChanged only when the state changes.
+    void set_state(TradingState s) {
+        if (s == state_) {
+            return;
+        }
+        state_ = s;
+        sink_(Event::state_changed(s));
+    }
+    [[nodiscard]] TradingState state() const noexcept { return state_; }
+
+    // DECISIONS.md 013. Configuration: not an event, not in the log.
+    void set_stp_policy(StpPolicy p) noexcept { stp_ = p; }
+    [[nodiscard]] StpPolicy stp_policy() const noexcept { return stp_; }
+
+    // ---- recovery ---------------------------------------------------------
+
+    // Applies one event from a recorded stream: no matching, nothing emitted.
+    // Feeding a book's whole stream, in order, to an empty book of the same
+    // geometry reproduces it: levels, orders, owners, queue order and state
+    // (DECISIONS.md 015). Returns false, changing nothing, if the event does
+    // not fit the current state — the log is corrupt, truncated or reordered.
+    [[nodiscard]] bool replay(const Event& e) noexcept {
+        switch (e.type) {
+            case EventType::Accepted:
+                if (e.id == 0 || e.qty == 0 || !in_band(e.price) ||
+                    index_.find(e.id) != npos32 || pool_.in_use() == pool_.capacity()) {
+                    return false;
+                }
+                place(e.id, e.side, e.price, e.qty, e.owner);
+                return true;
+            case EventType::Trade: {
+                // A fill always takes the head of the best level opposite
+                // the taker, at that level's price.
+                const std::uint32_t i = index_.find(e.maker_id);
+                if (i == npos32) {
+                    return false;
+                }
+                FastOrder& o = pool_[i];
+                const Level& level = levels_of(o.side)[o.tick];
+                const std::uint32_t best = o.side == Side::Buy ? bits_of(o.side).last()
+                                                               : bits_of(o.side).first();
+                if (o.side == e.side || e.qty == 0 || e.qty > o.qty ||
+                    price_of(o) != e.price || level.fifo.head != i || best != o.tick) {
+                    return false;
+                }
+                if (e.qty == o.qty) {
+                    remove_resting(i);
+                } else {
+                    o.qty -= e.qty;
+                    levels_of(o.side)[o.tick].agg -= e.qty;
+                }
+                return true;
+            }
+            case EventType::Reduced: {
+                const std::uint32_t i = index_.find(e.id);
+                if (i == npos32) {
+                    return false;
+                }
+                FastOrder& o = pool_[i];
+                if (e.qty == 0 || e.qty > o.qty || price_of(o) != e.price ||
+                    o.side != e.side) {
+                    return false;
+                }
+                levels_of(o.side)[o.tick].agg -= o.qty - e.qty;
+                o.qty = e.qty;
+                return true;
+            }
+            case EventType::Cancelled: {
+                const std::uint32_t i = index_.find(e.id);
+                if (i == npos32 || pool_[i].qty != e.qty || pool_[i].side != e.side ||
+                    price_of(pool_[i]) != e.price) {
+                    return false;
+                }
+                remove_resting(i);
+                return true;
+            }
+            case EventType::StateChanged:
+                if (e.qty > static_cast<Quantity>(TradingState::Halted)) {
+                    return false;
+                }
+                state_ = static_cast<TradingState>(e.qty);
+                return true;
+            case EventType::Rejected:
+            case EventType::Done: return true;  // nothing in the book changed
+        }
+        return false;
     }
 
     // ---- queries ----------------------------------------------------------
@@ -204,8 +315,18 @@ public:
         return pool_[i].qty;
     }
 
-    [[nodiscard]] std::size_t order_count() const noexcept {
-        return pool_.in_use();
+    [[nodiscard]] std::size_t order_count() const noexcept { return pool_.in_use(); }
+
+    // The order with the highest priority on `side`: the head of the queue at
+    // the best price. It is the order the next opposite taker would trade
+    // with first.
+    [[nodiscard]] std::optional<OrderId> front_order(Side side) const noexcept {
+        const std::uint32_t t =
+            side == Side::Buy ? bits_of(side).last() : bits_of(side).first();
+        if (t == npos32) {
+            return std::nullopt;
+        }
+        return pool_[levels_of(side)[t].fifo.head].id;
     }
 
     // Level-2 depth, best price first. Fills at most out.size() rows and
@@ -216,8 +337,7 @@ public:
         std::size_t n = 0;
         std::uint32_t t = side == Side::Buy ? b.last() : b.first();
         while (t != npos32 && n < out.size()) {
-            out[n++] = LevelView{base_ + static_cast<Price>(t), lv[t].agg,
-                                 lv[t].count};
+            out[n++] = LevelView{base_ + static_cast<Price>(t), lv[t].agg, lv[t].count};
             t = side == Side::Buy ? b.next_below(t) : b.next_above(t);
         }
         return n;
@@ -325,9 +445,7 @@ private:
     [[nodiscard]] const std::vector<Level>& levels_of(Side s) const noexcept {
         return levels_[side_ix(s)];
     }
-    [[nodiscard]] TieredBitmap& bits_of(Side s) noexcept {
-        return bits_[side_ix(s)];
-    }
+    [[nodiscard]] TieredBitmap& bits_of(Side s) noexcept { return bits_[side_ix(s)]; }
     [[nodiscard]] const TieredBitmap& bits_of(Side s) const noexcept {
         return bits_[side_ix(s)];
     }
@@ -353,12 +471,54 @@ private:
         return avail;
     }
 
+    // What a fill-or-kill order of `owner` could actually fill. Without an
+    // owner that is the level aggregates. With one, self-trade prevention
+    // decides order by order, so the orders are walked: under CancelNewest
+    // the taker cannot get past its own resting order, under CancelOldest
+    // that order will be cancelled rather than traded (DECISIONS.md 013).
+    [[nodiscard]] Quantity fillable_quantity(Side side, Price limit, Quantity need,
+                                             OwnerId owner) const noexcept {
+        if (owner == 0) {
+            return crossable_quantity(side, limit, need);
+        }
+        const TieredBitmap& b = bits_of(opposite(side));
+        const std::vector<Level>& lv = levels_of(opposite(side));
+        Quantity avail = 0;
+        std::uint32_t t = side == Side::Buy ? b.first() : b.last();
+        while (t != npos32) {
+            if (!is_better_or_equal(side, limit, base_ + static_cast<Price>(t))) {
+                break;
+            }
+            for (std::uint32_t i = lv[t].fifo.head; i != npos32; i = pool_[i].next) {
+                const FastOrder& o = pool_[i];
+                if (o.owner == owner) {
+                    if (stp_ == StpPolicy::CancelNewest) {
+                        return avail;
+                    }
+                    continue;
+                }
+                avail += o.qty;
+                if (avail >= need) {
+                    return avail;
+                }
+            }
+            t = side == Side::Buy ? b.next_above(t) : b.next_below(t);
+        }
+        return avail;
+    }
+
+    struct Matched {
+        Quantity remaining;  // the taker's unfilled quantity
+        bool self_trade;  // matching stopped at the taker's own order
+    };
+
     // Price-time priority sweep: best opposite level first, FIFO order within
-    // a level. Returns the taker's unfilled remainder.
-    Quantity match(OrderId taker, Side side, Price limit, Quantity qty) {
+    // a level.
+    Matched match(OrderId taker, Side side, Price limit, Quantity qty, OwnerId owner) {
         TieredBitmap& b = bits_of(opposite(side));
         std::vector<Level>& lv = levels_of(opposite(side));
         Quantity remaining = qty;
+        bool self_trade = false;
         while (remaining > 0) {
             const std::uint32_t t = side == Side::Buy ? b.first() : b.last();
             if (t == npos32) {
@@ -372,6 +532,20 @@ private:
             while (remaining > 0 && !level.fifo.empty()) {
                 const std::uint32_t mi = level.fifo.head;
                 FastOrder& maker = pool_[mi];
+                if (owner != 0 && maker.owner == owner) {
+                    if (stp_ == StpPolicy::CancelNewest) {
+                        self_trade = true;
+                        break;
+                    }
+                    sink_(Event::cancelled(maker.id, maker.side, level_price, maker.qty,
+                                           EndReason::SelfTrade));
+                    level.agg -= maker.qty;
+                    level.fifo.unlink(pool_, mi);
+                    --level.count;
+                    index_.erase(maker.id);  // before release, as below
+                    pool_.release(mi);
+                    continue;
+                }
                 const Quantity fill = remaining < maker.qty ? remaining : maker.qty;
                 maker.qty -= fill;
                 level.agg -= fill;
@@ -389,11 +563,16 @@ private:
             if (level.count == 0) {
                 b.clear(t);
             }
+            if (self_trade) {
+                break;
+            }
         }
-        return remaining;
+        return Matched{remaining, self_trade};
     }
 
-    void rest(OrderId id, Side side, Price price, Quantity qty) {
+    // Puts an order at the back of its level's queue. Emits nothing: submit
+    // announces it with Accepted, replay says nothing.
+    void place(OrderId id, Side side, Price price, Quantity qty, OwnerId owner) noexcept {
         const std::uint32_t i = pool_.acquire();
         // Capacity was checked before matching, and matching only releases
         // slots, so acquisition cannot fail here.
@@ -403,6 +582,7 @@ private:
         o.qty = qty;
         o.tick = tick_of(price);
         o.side = side;
+        o.owner = owner;
         Level& level = levels_of(side)[o.tick];
         level.fifo.push_back(pool_, i);
         ++level.count;
@@ -411,7 +591,6 @@ private:
             bits_of(side).set(o.tick);
         }
         index_.insert(id, i);
-        sink_(Event::accepted(id, side, price, qty));
     }
 
     // Shared tail of cancel / modify: unlink, un-index, release. No search.
@@ -434,7 +613,9 @@ private:
     SlotPool<FastOrder> pool_;
     IdIndex index_;
     std::array<std::vector<Level>, 2> levels_;  // [Buy, Sell]
-    std::array<TieredBitmap, 2> bits_;          // [Buy, Sell]
+    std::array<TieredBitmap, 2> bits_;  // [Buy, Sell]
+    TradingState state_{TradingState::Open};
+    StpPolicy stp_{StpPolicy::CancelNewest};
     [[no_unique_address]] Sink sink_{};
 };
 

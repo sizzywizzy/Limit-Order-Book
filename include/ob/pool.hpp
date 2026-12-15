@@ -41,9 +41,8 @@ public:
     explicit SlotPool(std::size_t capacity) : slots_(capacity) {
         assert(capacity < npos32);
         for (std::size_t i = 0; i < capacity; ++i) {
-            slots_[i].next = (i + 1 < capacity)
-                                 ? static_cast<std::uint32_t>(i + 1)
-                                 : npos32;
+            slots_[i].next =
+                (i + 1 < capacity) ? static_cast<std::uint32_t>(i + 1) : npos32;
         }
         free_head_ = capacity ? 0 : npos32;
     }

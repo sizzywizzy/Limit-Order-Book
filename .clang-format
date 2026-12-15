@@ -1,0 +1,21 @@
+# The style the code was already written in, written down so a machine can
+# check it. Check: scripts/format.sh        Fix: scripts/format.sh --fix
+# CI pins clang-format 18.1.8 (pip install clang-format==18.1.8); other
+# versions break lines differently.
+BasedOnStyle: Google
+IndentWidth: 4
+AccessModifierOffset: -4
+ColumnLimit: 90
+DerivePointerAlignment: false
+PointerAlignment: Left
+AllowShortFunctionsOnASingleLine: All
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+# Trailing comments are aligned by hand where alignment helps; leave them.
+AlignTrailingComments:
+  Kind: Leave
+# Include order is deliberate in places (tests/alloc_counter.hpp must come
+# first; <windows.h> needs its macros defined before it).
+SortIncludes: Never
+IncludeBlocks: Preserve

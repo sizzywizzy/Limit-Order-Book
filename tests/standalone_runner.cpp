@@ -9,10 +9,15 @@
 // bigger arguments:  ./ob_check 10000 300 1000000
 //
 // Layers run here: component fuzz (TieredBitmap and IdIndex against obvious
-// reference models), the unit scenario set against BOTH engines, randomized
-// property sequences against both engines, the naive-vs-fast differential
-// stream comparison, deterministic replay, and the steady-state
-// zero-allocation proof for the fast engine.
+// reference models), the unit scenario set against every book, randomized
+// property sequences against every book, the differential stream comparison
+// of FastBook against the oracle and against the std::map baseline,
+// deterministic replay, and the steady-state zero-allocation check for the
+// fast engine, and rebuilding the fast engine from its own event log.
+//
+// "Every book" is the two engines plus the benchmark baseline
+// (baseline/book_map.hpp): a baseline that is not checked against the engine
+// it is compared with could be fast by being wrong.
 
 #include "alloc_counter.hpp"  // must precede any allocation in this TU
 
@@ -23,14 +28,19 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../baseline/book_map.hpp"
 #include "harness.hpp"
 #include "ob/bitmap.hpp"
 #include "ob/book_fast.hpp"
 #include "ob/book_naive.hpp"
 #include "ob/id_index.hpp"
+#include "feed_scenarios.hpp"
+#include "pipeline_scenarios.hpp"
 #include "scenarios.hpp"
 
 namespace {
+
+using MapBook = obbaseline::MapBook<ob::VectorSink>;
 
 struct Reporter {
     int passed = 0;
@@ -108,14 +118,15 @@ void fuzz_bitmap(Reporter& rep) {
                 if (bm.next_above(q) != above || bm.next_below(q) != below ||
                     bm.test(q) != (ref[q] != 0)) {
                     ok = false;
-                    first_err = "next_above/next_below/test mismatch n=" +
-                                std::to_string(n) + " q=" + std::to_string(q);
+                    first_err =
+                        "next_above/next_below/test mismatch n=" + std::to_string(n) +
+                        " q=" + std::to_string(q);
                     break;
                 }
             }
         }
-        rep.check(ok, "bitmap fuzz n=" + std::to_string(n) +
-                          (ok ? "" : (": " + first_err)));
+        rep.check(ok,
+                  "bitmap fuzz n=" + std::to_string(n) + (ok ? "" : (": " + first_err)));
     }
 }
 
@@ -137,8 +148,7 @@ void fuzz_id_index(Reporter& rep) {
         if (roll < 50 && ref.size() < cap) {
             const ob::OrderId key = 1 + obtest::rnd(rng, 10000);
             if (!ref.contains(key)) {
-                const auto val =
-                    static_cast<std::uint32_t>(obtest::rnd(rng, 1u << 20));
+                const auto val = static_cast<std::uint32_t>(obtest::rnd(rng, 1u << 20));
                 ix.insert(key, val);
                 ref.emplace(key, val);
                 present.push_back(key);
@@ -165,8 +175,7 @@ void fuzz_id_index(Reporter& rep) {
         for (int probe = 0; probe < 3; ++probe) {
             const ob::OrderId key = 1 + obtest::rnd(rng, 10000);
             const auto it = ref.find(key);
-            const std::uint32_t expect =
-                it == ref.end() ? ob::npos32 : it->second;
+            const std::uint32_t expect = it == ref.end() ? ob::npos32 : it->second;
             if (ix.find(key) != expect) {
                 ok = false;
                 first_err = "find mismatch key=" + std::to_string(key);
@@ -231,64 +240,103 @@ void zero_alloc_check(Reporter& rep, std::size_t ops) {
     const std::uint64_t after = obtest::allocations();
 
     if (!obtest::alloc_counting_enabled) {
-        std::printf("note: allocation counting disabled (sanitizer build); "
-                    "zero-alloc check skipped\n");
+        std::printf(
+            "note: allocation counting disabled (sanitizer build); "
+            "zero-alloc check skipped\n");
         return;
     }
-    rep.check(after == before,
-              "fast engine steady state allocates nothing (" +
-                  std::to_string(after - before) + " allocations over " +
-                  std::to_string(ops) + " ops)");
+    rep.check(after == before, "fast engine steady state allocates nothing (" +
+                                   std::to_string(after - before) + " allocations over " +
+                                   std::to_string(ops) + " ops)");
+
+    // Rebuilding a book from a log uses the same pre-allocated structures.
+    ob::FastBook<ob::VectorSink> source(p.base, p.num_ticks, p.capacity);
+    for (std::size_t i = 0; i < ops / 2; ++i) {
+        obtest::apply(source, flow[i]);
+    }
+    const std::vector<ob::Event>& log = source.sink().events;
+    ob::FastBook<ob::NullSink> rebuilt(p.base, p.num_ticks, p.capacity);
+    const std::uint64_t r0 = obtest::allocations();
+    const std::size_t applied = ob::rebuild(rebuilt, log);
+    const std::uint64_t r1 = obtest::allocations();
+    rep.check(applied == log.size() && r1 == r0 &&
+                  rebuilt.order_count() == source.order_count(),
+              "rebuild from a " + std::to_string(log.size()) +
+                  "-event log allocates nothing (" + std::to_string(r1 - r0) +
+                  " allocations)");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    const std::size_t prop_seqs =
-        argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 400;
-    const std::size_t prop_ops =
-        argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 250;
-    const std::size_t diff_ops =
-        argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 200000;
+    const std::size_t prop_seqs = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 400;
+    const std::size_t prop_ops = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 250;
+    const std::size_t diff_ops = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 200000;
 
     Reporter rep;
 
     fuzz_bitmap(rep);
     fuzz_id_index(rep);
 
-    const auto check = [&rep](bool ok, const std::string& what) {
-        rep.check(ok, what);
-    };
+    const auto check = [&rep](bool ok, const std::string& what) { rep.check(ok, what); };
     obtest::unit_scenarios<ob::FastBook<ob::VectorSink>>(check, "fast");
     obtest::unit_scenarios<ob::NaiveBook<ob::VectorSink>>(check, "naive");
+    obtest::unit_scenarios<MapBook>(check, "map");
+    obtest::recovery_scenarios(check);
+    obtest::feed_scenarios(check);
+    obtest::pipeline_scenarios(check);
 
-    {  // property sequences, both engines, distinct seeds per sequence
+    {  // property sequences, every book, distinct seeds per sequence
         std::string err;
         std::size_t done = 0;
         for (std::size_t s = 0; s < prop_seqs && err.empty(); ++s) {
             err = obtest::run_property_sequence<ob::FastBook<ob::VectorSink>>(
                 1000 + s, obtest::BookParams{}, prop_ops);
             if (err.empty()) {
-                err = obtest::run_property_sequence<
-                    ob::NaiveBook<ob::VectorSink>>(1000 + s,
-                                                   obtest::BookParams{},
-                                                   prop_ops);
+                err = obtest::run_property_sequence<ob::NaiveBook<ob::VectorSink>>(
+                    1000 + s, obtest::BookParams{}, prop_ops);
+            }
+            if (err.empty()) {
+                err = obtest::run_property_sequence<MapBook>(
+                    1000 + s, obtest::BookParams{}, prop_ops);
             }
             ++done;
         }
-        rep.check_empty(err, "property sequences x" + std::to_string(done) +
-                                 " (" + std::to_string(prop_ops) +
-                                 " ops each, both engines)");
+        rep.check_empty(err, "property sequences x" + std::to_string(done) + " (" +
+                                 std::to_string(prop_ops) +
+                                 " ops each, fast + naive + map)");
     }
 
-    rep.check_empty(
-        obtest::run_differential(31337, obtest::BookParams{}, diff_ops),
-        "differential naive-vs-fast over " + std::to_string(diff_ops) + " ops");
+    // Two seeds, half the operations each: an even and an odd seed run under
+    // the two self-trade policies (harness.hpp, policy_for).
+    for (const std::uint64_t seed : {31337ull, 31338ull}) {
+        const std::size_t n = diff_ops / 2;
+        const std::string label =
+            " over " + std::to_string(n) + " ops, seed " + std::to_string(seed);
+        rep.check_empty(obtest::run_differential(seed, obtest::BookParams{}, n),
+                        "differential naive-vs-fast" + label);
+        rep.check_empty(obtest::run_differential_against<MapBook>(
+                            "map", seed, obtest::BookParams{}, n),
+                        "differential map-vs-fast" + label);
+    }
+
+    {  // rebuild from the event log, fast engine (DECISIONS.md 015)
+        std::string err;
+        std::size_t done = 0;
+        const std::size_t seqs = prop_seqs / 4 > 0 ? prop_seqs / 4 : 1;
+        for (std::size_t s = 0; s < seqs && err.empty(); ++s) {
+            err = obtest::run_rebuild_sequence(5000 + s, obtest::BookParams{},
+                                               prop_ops * 2);
+            ++done;
+        }
+        rep.check_empty(err, "rebuild from event log x" + std::to_string(done) + " (" +
+                                 std::to_string(prop_ops * 2) + " ops each)");
+    }
 
     replay_check(rep, 50000);
     zero_alloc_check(rep, 100000);
 
-    std::printf("%s: %d checks passed, %d failed\n",
-                rep.failed == 0 ? "OK" : "FAILED", rep.passed, rep.failed);
+    std::printf("%s: %d checks passed, %d failed\n", rep.failed == 0 ? "OK" : "FAILED",
+                rep.passed, rep.failed);
     return rep.failed == 0 ? 0 : 1;
 }

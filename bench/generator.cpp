@@ -1,45 +1,16 @@
-// Timer plumbing and configuration description for the benchmark harness.
-// The flow driver itself is the template in generator.hpp.
+// Configuration description and the replay recorder for the benchmark
+// harness. The flow driver is the template in generator.hpp; the timer is in
+// timer.hpp.
 
 #include "generator.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <sstream>
 
 #include "ob/book_fast.hpp"
 
 namespace obbench {
-
-#if defined(__x86_64__) || defined(_M_X64)
-
-std::uint64_t ticks() noexcept { return __rdtsc(); }
-const char* timer_name() noexcept { return "rdtsc"; }
-
-#else
-
-std::uint64_t ticks() noexcept {
-    return static_cast<std::uint64_t>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-}
-const char* timer_name() noexcept { return "steady_clock"; }
-
-#endif
-
-// Measure the tick rate against steady_clock over a fixed window. Invariant
-// TSCs on every remotely modern x86 make one calibration at startup enough.
-double calibrate_ticks_per_ns() {
-    using clock = std::chrono::steady_clock;
-    const auto wall0 = clock::now();
-    const std::uint64_t t0 = ticks();
-    while (clock::now() - wall0 < std::chrono::milliseconds(200)) {
-    }
-    const std::uint64_t t1 = ticks();
-    const auto wall1 = clock::now();
-    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        wall1 - wall0)
-                        .count();
-    return static_cast<double>(t1 - t0) / static_cast<double>(ns);
-}
 
 namespace {
 
@@ -50,14 +21,15 @@ int event_code(ob::EventType t) {
         case ob::EventType::Reduced: return 2;
         case ob::EventType::Cancelled: return 3;
         case ob::EventType::Rejected: return 4;
+        case ob::EventType::Done: return 5;
+        case ob::EventType::StateChanged: return 6;
     }
     return -1;
 }
 
 std::uint64_t rrnd(std::mt19937_64& g, std::uint64_t n) { return g() % n; }
 
-std::uint64_t rgeom(std::mt19937_64& g, std::uint64_t stop_percent,
-                    std::uint64_t cap) {
+std::uint64_t rgeom(std::mt19937_64& g, std::uint64_t stop_percent, std::uint64_t cap) {
     std::uint64_t k = 0;
     while (k < cap && rrnd(g, 100) >= stop_percent) {
         ++k;
@@ -71,9 +43,7 @@ ReplayStats record_replay(const ReplayConfig& cfg, std::FILE* out) {
     const ob::Price lo = cfg.base;
     const ob::Price hi = cfg.base + static_cast<ob::Price>(cfg.num_ticks) - 1;
     const ob::Price mid = cfg.base + static_cast<ob::Price>(cfg.num_ticks / 2);
-    const auto clamp = [lo, hi](ob::Price p) {
-        return p < lo ? lo : (p > hi ? hi : p);
-    };
+    const auto clamp = [lo, hi](ob::Price p) { return p < lo ? lo : (p > hi ? hi : p); };
 
     ob::FastBook<ob::VectorSink> book(cfg.base, cfg.num_ticks, cfg.capacity);
     LiveSet live;
@@ -117,23 +87,20 @@ ReplayStats record_replay(const ReplayConfig& cfg, std::FILE* out) {
             } else if (cross || op_type == ob::OrderType::IOC ||
                        op_type == ob::OrderType::FOK) {
                 const auto slip = static_cast<ob::Price>(rrnd(rng, 3));
-                op_price = op_side == ob::Side::Buy
-                               ? clamp(ba ? *ba + slip : mid)
-                               : clamp(bb ? *bb - slip : mid);
+                op_price = op_side == ob::Side::Buy ? clamp(ba ? *ba + slip : mid)
+                                                    : clamp(bb ? *bb - slip : mid);
             } else {
                 const auto off =
                     static_cast<ob::Price>(rgeom(rng, 12, cfg.num_ticks / 8));
-                op_price = op_side == ob::Side::Buy
-                               ? clamp((bb ? *bb : mid) - off)
-                               : clamp((ba ? *ba : mid) + off);
+                op_price = op_side == ob::Side::Buy ? clamp((bb ? *bb : mid) - off)
+                                                    : clamp((ba ? *ba : mid) + off);
                 if (op_side == ob::Side::Buy && ba && op_price >= *ba) {
                     op_price = clamp(*ba - 1);
                 } else if (op_side == ob::Side::Sell && bb && op_price <= *bb) {
                     op_price = clamp(*bb + 1);
                 }
             }
-            op_qty = rrnd(rng, 100) < 6 ? 40 + rrnd(rng, 160)
-                                        : 1 + rgeom(rng, 22, 60);
+            op_qty = rrnd(rng, 100) < 6 ? 40 + rrnd(rng, 160) : 1 + rgeom(rng, 22, 60);
             book.submit(op_id, op_side, op_type, op_price, op_qty);
         } else if (roll < 88 || live.empty()) {
             kind = 1;
@@ -157,20 +124,18 @@ ReplayStats record_replay(const ReplayConfig& cfg, std::FILE* out) {
         std::fprintf(out,
                      "%s{\"k\":%d,\"id\":%llu,\"s\":%d,\"t\":%d,\"p\":%lld,"
                      "\"q\":%llu,\"e\":[",
-                     i ? "," : "", kind,
-                     static_cast<unsigned long long>(op_id),
+                     i ? "," : "", kind, static_cast<unsigned long long>(op_id),
                      static_cast<int>(op_side), static_cast<int>(op_type),
                      static_cast<long long>(op_price),
                      static_cast<unsigned long long>(op_qty));
         bool first = true;
         for (const ob::Event& e : book.sink().events) {
-            std::fprintf(out, "%s[%d,%d,%d,%llu,%llu,%lld,%llu]",
-                         first ? "" : ",", event_code(e.type),
-                         static_cast<int>(e.side), static_cast<int>(e.reason),
-                         static_cast<unsigned long long>(e.id),
-                         static_cast<unsigned long long>(e.maker_id),
-                         static_cast<long long>(e.price),
-                         static_cast<unsigned long long>(e.qty));
+            std::fprintf(
+                out, "%s[%d,%d,%d,%llu,%llu,%lld,%llu]", first ? "" : ",",
+                event_code(e.type), static_cast<int>(e.side), static_cast<int>(e.reason),
+                static_cast<unsigned long long>(e.id),
+                static_cast<unsigned long long>(e.maker_id),
+                static_cast<long long>(e.price), static_cast<unsigned long long>(e.qty));
             first = false;
             ++stats.events;
             stats.trades += e.type == ob::EventType::Trade;
@@ -191,9 +156,9 @@ std::string describe(const FlowConfig& cfg) {
     std::ostringstream os;
     os << "seed=" << cfg.seed << " cancel-ratio=" << cfg.cancel_ratio
        << " reduce-ratio=" << cfg.reduce_ratio
-       << " aggressive-fraction=" << cfg.aggressive_fraction
-       << " depth=" << cfg.depth << " band=[" << cfg.base << ","
-       << cfg.base + static_cast<ob::Price>(cfg.num_ticks) << ")"
+       << " aggressive-fraction=" << cfg.aggressive_fraction << " depth=" << cfg.depth
+       << " band=[" << cfg.base << "," << cfg.base + static_cast<ob::Price>(cfg.num_ticks)
+       << ")"
        << " capacity=" << cfg.capacity;
     return os.str();
 }

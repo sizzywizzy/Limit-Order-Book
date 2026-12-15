@@ -12,8 +12,8 @@ namespace ob {
 // reference engine must stay obvious, because its job is to be trusted rather
 // than fast.
 struct Order {
-    OrderId   id{};
-    Side      side{Side::Buy};
+    OrderId id{};
+    Side side{Side::Buy};
     OrderType type{OrderType::Limit};
 
     // Limit price in ticks. Unused for Market orders.
@@ -22,6 +22,9 @@ struct Order {
     // Remaining quantity. Decremented as the order fills; an order reaching
     // zero is removed from the book.
     Quantity qty{};
+
+    // For self-trade prevention; 0 is "no owner" (DECISIONS.md 013).
+    OwnerId owner{0};
 };
 
 }  // namespace ob

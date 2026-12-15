@@ -20,6 +20,14 @@ data/*.csv
 data/*.json
 perf.data
 perf.data.old
+
+# Market data and whole-machine result sets. An ITCH day is gigabytes and is
+# NASDAQ's to distribute, not this repository's; scripts/bare_metal.sh writes
+# one results/<host>-<date>/ directory per run.
+*.itch
+*.NASDAQ_ITCH50
+*.NASDAQ_ITCH50.gz
+results/
 callgrind.out.*
 cachegrind.out.*
 
@@ -39,7 +47,6 @@ docs/dashboard.html
 .idea/
 *.swp
 .DS_Store
-.claude/settings.local.json
 
 # Python (scripts/plot.py)
 __pycache__/

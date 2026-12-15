@@ -20,17 +20,26 @@ include(Catch)
 # layers can be run on their own. See README.md, "Testing".
 #
 #   ob_test_basic        unit tests + component tests
-#   ob_test_properties   randomised invariants, replay, zero-alloc proof
-#   ob_test_differential naive vs fast, identical event streams
+#   ob_test_properties   randomised invariants, replay, zero-alloc check
+#   ob_test_differential fast vs naive and fast vs map, identical event streams
+#   ob_test_feed         ITCH reader, writer and replay (feed/)
+#   ob_test_pipeline     the lock-free ring and the three-thread pipeline
+#
+# The std::map benchmark baseline (baseline/book_map.hpp) runs under all three
+# layers alongside the two engines; the tests include it by relative path.
 set(OB_TEST_TARGETS
     basic
     properties
-    differential)
+    differential
+    feed
+    pipeline)
+
+find_package(Threads REQUIRED)
 
 foreach(layer IN LISTS OB_TEST_TARGETS)
     add_executable(ob_test_${layer} test_${layer}.cpp)
     target_link_libraries(ob_test_${layer}
-        PRIVATE ob ob_flags Catch2::Catch2WithMain)
+        PRIVATE ob ob_flags Catch2::Catch2WithMain Threads::Threads)
     # --allow-running-no-tests: a Catch2 run that records no assertions exits
     # 4, and a test that SKIPs records none. The zero-allocation test skips
     # under sanitizers — ASan interposes the allocator, so the counter it
@@ -46,5 +55,5 @@ endforeach()
 # CTest so it cannot bitrot; arguments scale it up to the full definition-of-
 # done run (see the file header).
 add_executable(ob_test_standalone standalone_runner.cpp)
-target_link_libraries(ob_test_standalone PRIVATE ob ob_flags)
+target_link_libraries(ob_test_standalone PRIVATE ob ob_flags Threads::Threads)
 add_test(NAME standalone_runner COMMAND ob_test_standalone 200 200 60000)

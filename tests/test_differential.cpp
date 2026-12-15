@@ -22,11 +22,17 @@
 #include <cstdint>
 #include <string>
 
+#include "../baseline/book_map.hpp"
 #include "harness.hpp"
 
-TEST_CASE("naive and fast engines emit identical event streams",
-          "[differential]") {
-    for (const std::uint64_t seed : {1ull, 31337ull, 987654321ull}) {
+namespace {
+using MapBook = obbaseline::MapBook<ob::VectorSink>;
+}  // namespace
+
+// Even and odd seeds run under the two self-trade policies (harness.hpp,
+// policy_for), so every seed list here has both.
+TEST_CASE("naive and fast engines emit identical event streams", "[differential]") {
+    for (const std::uint64_t seed : {1ull, 2ull, 31337ull, 987654322ull}) {
         const std::string err =
             obtest::run_differential(seed, obtest::BookParams{}, 40000);
         INFO(err);
@@ -46,15 +52,45 @@ TEST_CASE("differential across book geometries", "[differential]") {
         {{500, 8192, 2048}, 30000},  // wide: sparse levels, deep bitmap
     };
     for (const auto& g : geometries) {
-        const std::string err = obtest::run_differential(7, g.params, g.ops);
-        INFO(err);
-        REQUIRE(err.empty());
+        for (const std::uint64_t seed : {7ull, 8ull}) {
+            const std::string err = obtest::run_differential(seed, g.params, g.ops);
+            INFO(err);
+            REQUIRE(err.empty());
+        }
     }
 }
 
+// The benchmark baseline is held to the same standard as the oracle: a
+// baseline that diverged from the engine would make every speedup figure a
+// comparison between two different programs.
+TEST_CASE("map baseline and fast engine emit identical event streams",
+          "[differential][map]") {
+    for (const std::uint64_t seed : {1ull, 2ull, 31337ull, 987654322ull}) {
+        const std::string err = obtest::run_differential_against<MapBook>(
+            "map", seed, obtest::BookParams{}, 40000);
+        INFO(err);
+        REQUIRE(err.empty());
+    }
+    for (const obtest::BookParams& params :
+         {obtest::BookParams{1000, 64, 128}, obtest::BookParams{500, 8192, 2048}}) {
+        for (const std::uint64_t seed : {7ull, 8ull}) {
+            const std::string err =
+                obtest::run_differential_against<MapBook>("map", seed, params, 30000);
+            INFO(err);
+            REQUIRE(err.empty());
+        }
+    }
+}
+
+// 500,000 operations under each self-trade policy, against each other book.
 TEST_CASE("1,000,000-operation differential", "[.slow][differential]") {
-    const std::string err =
-        obtest::run_differential(31337, obtest::BookParams{}, 1000000);
-    INFO(err);
-    REQUIRE(err.empty());
+    for (const std::uint64_t seed : {31337ull, 31338ull}) {
+        std::string err = obtest::run_differential(seed, obtest::BookParams{}, 500000);
+        if (err.empty()) {
+            err = obtest::run_differential_against<MapBook>("map", seed,
+                                                            obtest::BookParams{}, 500000);
+        }
+        INFO(err);
+        REQUIRE(err.empty());
+    }
 }

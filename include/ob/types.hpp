@@ -27,9 +27,26 @@ using Quantity = std::uint64_t;
 // rather than silently overwriting it.
 using OrderId = std::uint64_t;
 
+// Who an order belongs to, for self-trade prevention (DECISIONS.md 013).
+// 0 means "no owner": such an order is never prevented from trading.
+using OwnerId = std::uint16_t;
+
 enum class Side : std::uint8_t {
     Buy,
     Sell,
+};
+
+// What the book does when an incoming order would trade with a resting order
+// of the same non-zero owner (DECISIONS.md 013).
+enum class StpPolicy : std::uint8_t {
+    CancelNewest,  // stop the incoming order and discard its remainder
+    CancelOldest,  // remove the resting order and keep matching
+};
+
+// DECISIONS.md 014.
+enum class TradingState : std::uint8_t {
+    Open,    // orders are accepted and matched
+    Halted,  // new orders are rejected; cancels and reductions still work
 };
 
 enum class OrderType : std::uint8_t {
@@ -53,8 +70,8 @@ inline constexpr std::uint32_t npos32 = 0xFFFFFFFFu;
 
 // One row of a level-2 depth snapshot, best price first.
 struct LevelView {
-    Price         price{0};
-    Quantity      qty{0};     // cached aggregate resting quantity
+    Price price{0};
+    Quantity qty{0};     // cached aggregate resting quantity
     std::uint32_t orders{0};  // number of resting orders at this price
 
     friend bool operator==(const LevelView&, const LevelView&) = default;

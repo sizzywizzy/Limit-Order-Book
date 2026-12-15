@@ -84,8 +84,7 @@ public:
                                PERF_FORMAT_TOTAL_TIME_ENABLED |
                                PERF_FORMAT_TOTAL_TIME_RUNNING;
             const int fd = static_cast<int>(
-                syscall(__NR_perf_event_open, &attr, 0, -1,
-                        i == 0 ? -1 : fds_[0], 0));
+                syscall(__NR_perf_event_open, &attr, 0, -1, i == 0 ? -1 : fds_[0], 0));
             if (fd < 0) {
                 if (i == 0) {
                     error_ = std::string("perf_event_open failed: ") +
@@ -108,21 +107,24 @@ public:
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
     void start() noexcept {
-        if (!ok_) return;
+        if (!ok_)
+            return;
         ioctl(fds_[0], PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP);
         ioctl(fds_[0], PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP);
     }
 
     CounterSet stop() noexcept {
         CounterSet out;
-        if (!ok_) return out;
+        if (!ok_)
+            return out;
         ioctl(fds_[0], PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP);
 
         // struct read_format { nr, time_enabled, time_running,
         //                      { value, id }[nr] }
         std::uint64_t buf[3 + 2 * kEvents]{};
         const ssize_t n = read(fds_[0], buf, sizeof(buf));
-        if (n <= 0) return out;
+        if (n <= 0)
+            return out;
 
         const std::uint64_t nr = buf[0];
         const std::uint64_t enabled = buf[1];
@@ -161,8 +163,7 @@ private:
         sw.config = PERF_COUNT_SW_TASK_CLOCK;
         sw.exclude_kernel = 1;
         sw.exclude_hv = 1;
-        const int fd = static_cast<int>(
-            syscall(__NR_perf_event_open, &sw, 0, -1, -1, 0));
+        const int fd = static_cast<int>(syscall(__NR_perf_event_open, &sw, 0, -1, -1, 0));
         if (fd >= 0) {
             close(fd);
             return " — software events work, so perf_event_open is permitted; "
@@ -210,20 +211,19 @@ private:
 
 // Per-operation averages, printed the way `perf stat` prints them so the two
 // can be compared directly.
-inline void report_counters(const char* label, const CounterSet& c,
-                            std::size_t ops) {
-    if (ops == 0) return;
+inline void report_counters(const char* label, const CounterSet& c, std::size_t ops) {
+    if (ops == 0)
+        return;
     const auto per = [ops](std::uint64_t v) {
         return static_cast<double>(v) / static_cast<double>(ops);
     };
-    std::printf("%-16s %10.1f cyc  %10.1f ins  %5.2f IPC  %8.3f cache-ref  "
-                "%8.3f cache-miss  %7.3f branch-miss\n",
-                label, per(c.cycles), per(c.instructions),
-                c.cycles ? static_cast<double>(c.instructions) /
-                               static_cast<double>(c.cycles)
-                         : 0.0,
-                per(c.cache_references), per(c.cache_misses),
-                per(c.branch_misses));
+    std::printf(
+        "%-16s %10.1f cyc  %10.1f ins  %5.2f IPC  %8.3f cache-ref  "
+        "%8.3f cache-miss  %7.3f branch-miss\n",
+        label, per(c.cycles), per(c.instructions),
+        c.cycles ? static_cast<double>(c.instructions) / static_cast<double>(c.cycles)
+                 : 0.0,
+        per(c.cache_references), per(c.cache_misses), per(c.branch_misses));
 }
 
 }  // namespace obbench

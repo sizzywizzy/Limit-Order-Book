@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "../baseline/book_map.hpp"
 #include "harness.hpp"
 #include "ob/book_fast.hpp"
 #include "ob/book_naive.hpp"
@@ -65,18 +66,44 @@ TEST_CASE("naive engine holds all invariants over randomized sequences",
     }
 }
 
+TEST_CASE("map baseline holds all invariants over randomized sequences",
+          "[properties][map]") {
+    for (std::size_t s = 0; s < kSequences; ++s) {
+        const std::string err =
+            obtest::run_property_sequence<obbaseline::MapBook<ob::VectorSink>>(
+                kSeedBase + s, obtest::BookParams{}, kOpsPerSequence);
+        INFO(err);
+        REQUIRE(err.empty());
+    }
+}
+
 // Phase 1 definition of done asks for 10,000+ sequences; that budget belongs
 // to a deliberate run, not every CI push. Hidden behind the [.slow] tag:
 //     ./ob_test_properties "[slow]"
 TEST_CASE("10,000 sequences per engine", "[.slow][properties]") {
     for (std::size_t s = 0; s < 10000; ++s) {
-        std::string err =
-            obtest::run_property_sequence<ob::FastBook<ob::VectorSink>>(
-                kSeedBase + s, obtest::BookParams{}, 300);
+        std::string err = obtest::run_property_sequence<ob::FastBook<ob::VectorSink>>(
+            kSeedBase + s, obtest::BookParams{}, 300);
         if (err.empty()) {
             err = obtest::run_property_sequence<ob::NaiveBook<ob::VectorSink>>(
                 kSeedBase + s, obtest::BookParams{}, 300);
         }
+        if (err.empty()) {
+            err = obtest::run_property_sequence<obbaseline::MapBook<ob::VectorSink>>(
+                kSeedBase + s, obtest::BookParams{}, 300);
+        }
+        INFO(err);
+        REQUIRE(err.empty());
+    }
+}
+
+// DECISIONS.md 015: a second book built from the first one's event log must
+// be indistinguishable from it for every later operation.
+TEST_CASE("fast engine rebuilt from its event log continues identically",
+          "[properties][recovery]") {
+    for (std::size_t s = 0; s < kSequences / 4; ++s) {
+        const std::string err = obtest::run_rebuild_sequence(
+            5000 + s, obtest::BookParams{}, kOpsPerSequence * 2);
         INFO(err);
         REQUIRE(err.empty());
     }
@@ -130,5 +157,28 @@ TEST_CASE("fast engine allocates nothing in the steady state",
     }
     const std::uint64_t after = obtest::allocations();
 
+    REQUIRE(after - before == 0);
+}
+
+TEST_CASE("rebuilding from an event log allocates nothing",
+          "[properties][allocation][recovery]") {
+    if (!obtest::alloc_counting_enabled) {
+        SKIP("allocation counting disabled under this build (sanitizers)");
+    }
+    const obtest::BookParams p{1000, 2048, 4096};
+    ob::FastBook<ob::VectorSink> source(p.base, p.num_ticks, p.capacity);
+    obtest::FlowGen gen(9002, p);
+    for (std::size_t i = 0; i < 50000; ++i) {
+        obtest::apply(source, gen.next());
+    }
+    const std::vector<ob::Event>& log = source.sink().events;
+
+    ob::FastBook<ob::NullSink> rebuilt(p.base, p.num_ticks, p.capacity);
+    const std::uint64_t before = obtest::allocations();
+    const std::size_t applied = ob::rebuild(rebuilt, log);
+    const std::uint64_t after = obtest::allocations();
+
+    REQUIRE(applied == log.size());
+    REQUIRE(rebuilt.order_count() == source.order_count());
     REQUIRE(after - before == 0);
 }

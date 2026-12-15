@@ -33,9 +33,7 @@ inline std::atomic<std::uint64_t> alloc_count{0};
 
 inline constexpr bool alloc_counting_enabled = OBTEST_COUNT_ALLOCS != 0;
 
-inline std::uint64_t allocations() {
-    return alloc_count.load(std::memory_order_relaxed);
-}
+inline std::uint64_t allocations() { return alloc_count.load(std::memory_order_relaxed); }
 
 }  // namespace obtest
 
@@ -112,8 +110,12 @@ OBTEST_NOINLINE void operator delete(void* p) noexcept {
 OBTEST_NOINLINE void operator delete[](void* p) noexcept {
     obtest::detail::counted_free(p, alignof(std::max_align_t));
 }
-OBTEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
-OBTEST_NOINLINE void operator delete[](void* p, std::size_t) noexcept { ::operator delete[](p); }
+OBTEST_NOINLINE void operator delete(void* p, std::size_t) noexcept {
+    ::operator delete(p);
+}
+OBTEST_NOINLINE void operator delete[](void* p, std::size_t) noexcept {
+    ::operator delete[](p);
+}
 OBTEST_NOINLINE void operator delete(void* p, const std::nothrow_t&) noexcept {
     ::operator delete(p);
 }
@@ -126,10 +128,12 @@ OBTEST_NOINLINE void operator delete(void* p, std::align_val_t align) noexcept {
 OBTEST_NOINLINE void operator delete[](void* p, std::align_val_t align) noexcept {
     obtest::detail::counted_free(p, static_cast<std::size_t>(align));
 }
-OBTEST_NOINLINE void operator delete(void* p, std::size_t, std::align_val_t align) noexcept {
+OBTEST_NOINLINE void operator delete(void* p, std::size_t,
+                                     std::align_val_t align) noexcept {
     ::operator delete(p, align);
 }
-OBTEST_NOINLINE void operator delete[](void* p, std::size_t, std::align_val_t align) noexcept {
+OBTEST_NOINLINE void operator delete[](void* p, std::size_t,
+                                       std::align_val_t align) noexcept {
     ::operator delete[](p, align);
 }
 

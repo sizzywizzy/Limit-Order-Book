@@ -11,10 +11,10 @@
 // The driver keeps its own live-order table, maintained purely from the
 // engine's event stream, so cancel and reduce targets are always real orders
 // — a cancel that missed would measure the rejection path, not the cancel
-// path. All bookkeeping happens OUTSIDE the timed window; the engine call is
-// the only thing between the two timestamps. (The tracking table uses
-// std::unordered_map deliberately: it is measurement scaffolding, not the
-// engine, and it is never inside the timed region.)
+// path. All bookkeeping is outside the timed window, and the window's edges
+// are serialised (see ticks_begin) so that it stays outside when the CPU
+// reorders. (The tracking table uses std::unordered_map: it is measurement
+// scaffolding, not the engine.)
 
 #include <cstddef>
 #include <cstdint>
@@ -27,14 +27,8 @@
 #include "counters.hpp"
 #include "ob/events.hpp"
 #include "ob/types.hpp"
-
-#if defined(__x86_64__) || defined(_M_X64)
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
-#include <x86intrin.h>
-#endif
-#endif
+#include "checksum.hpp"
+#include "timer.hpp"
 
 namespace obbench {
 
@@ -88,14 +82,6 @@ struct ReplayStats {
 
 ReplayStats record_replay(const ReplayConfig& cfg, std::FILE* out);
 
-// Timestamp source. rdtsc on x86-64 — steady_clock's ~100 ns granularity on
-// Windows cannot resolve a ~20 ns cancel. Calibrated against steady_clock at
-// startup; unserialised, so individual samples carry a few ns of jitter,
-// which RESULTS.md lists under threats to validity.
-std::uint64_t ticks() noexcept;
-double calibrate_ticks_per_ns();
-const char* timer_name() noexcept;
-
 // Fixed-purpose event sink: appends to a pre-reserved buffer. No allocation
 // once reserved (reserve() outlives every op; clear() keeps capacity).
 struct BenchSink {
@@ -109,9 +95,7 @@ public:
     void on_events(const std::vector<ob::Event>& events) {
         for (const ob::Event& e : events) {
             switch (e.type) {
-                case ob::EventType::Accepted:
-                    add(e.id, e.price, e.qty);
-                    break;
+                case ob::EventType::Accepted: add(e.id, e.price, e.qty); break;
                 case ob::EventType::Trade: {
                     auto it = info_.find(e.maker_id);
                     if (it != info_.end()) {
@@ -129,11 +113,10 @@ public:
                     }
                     break;
                 }
-                case ob::EventType::Cancelled:
-                    remove(e.id);
-                    break;
+                case ob::EventType::Cancelled: remove(e.id); break;
                 case ob::EventType::Rejected:
-                    break;
+                case ob::EventType::Done:
+                case ob::EventType::StateChanged: break;  // no resting order changed
             }
         }
     }
@@ -195,6 +178,12 @@ struct RunStats {
     std::size_t executed{0};
     std::size_t trades{0};
 
+    // FNV-1a over every event the book emitted, in order. Two runs with the
+    // same seed and operation count must print the same value whatever the
+    // engine; if they do not, the engines did different work and their
+    // timings are not comparable.
+    std::uint64_t stream_hash{0xcbf29ce484222325ull};
+
     // Operation composition of the *measured* region (post warm-up), so
     // whole-region counter totals can be read per operation.
     std::size_t measured{0};
@@ -210,9 +199,7 @@ struct RunStats {
 std::string describe(const FlowConfig& cfg);
 
 namespace detail {
-inline std::uint64_t rnd(std::mt19937_64& g, std::uint64_t n) {
-    return g() % n;
-}
+inline std::uint64_t rnd(std::mt19937_64& g, std::uint64_t n) { return g() % n; }
 inline std::uint64_t geometric(std::mt19937_64& g, std::uint64_t stop_percent,
                                std::uint64_t cap) {
     std::uint64_t k = 0;
@@ -224,11 +211,12 @@ inline std::uint64_t geometric(std::mt19937_64& g, std::uint64_t stop_percent,
 }  // namespace detail
 
 // Drives `orders` operations into the book. The first `warmup` are executed
-// but not recorded. The engine call is the only code between the timestamps.
+// but not recorded. The engine call is the only code between the timestamps,
+// and the timestamps are serialised so it is also the only code that runs
+// between them.
 template <typename Book>
 RunStats run_flow(Book& book, const FlowConfig& cfg, std::size_t orders,
-                  std::size_t warmup, Samples& out,
-                  PerfCounters* counters = nullptr) {
+                  std::size_t warmup, Samples& out, PerfCounters* counters = nullptr) {
     using detail::geometric;
     using detail::rnd;
 
@@ -242,9 +230,7 @@ RunStats run_flow(Book& book, const FlowConfig& cfg, std::size_t orders,
     const ob::Price lo = cfg.base;
     const ob::Price hi = cfg.base + static_cast<ob::Price>(cfg.num_ticks) - 1;
     const ob::Price mid = cfg.base + static_cast<ob::Price>(cfg.num_ticks / 2);
-    const auto clamp = [lo, hi](ob::Price p) {
-        return p < lo ? lo : (p > hi ? hi : p);
-    };
+    const auto clamp = [lo, hi](ob::Price p) { return p < lo ? lo : (p > hi ? hi : p); };
     const std::uint64_t passive_stop =
         cfg.depth > 0 ? (100 / cfg.depth > 2 ? 100 / cfg.depth : 2) : 20;
 
@@ -262,10 +248,9 @@ RunStats run_flow(Book& book, const FlowConfig& cfg, std::size_t orders,
     const auto cancel_upto =
         static_cast<std::uint64_t>(cfg.cancel_ratio / total_w * 1000.0);
     const auto reduce_upto =
-        cancel_upto +
-        static_cast<std::uint64_t>(cfg.reduce_ratio / total_w * 1000.0);
-    const auto aggressive_upto = static_cast<std::uint64_t>(
-        cfg.aggressive_fraction * 1000.0);
+        cancel_upto + static_cast<std::uint64_t>(cfg.reduce_ratio / total_w * 1000.0);
+    const auto aggressive_upto =
+        static_cast<std::uint64_t>(cfg.aggressive_fraction * 1000.0);
     const std::size_t min_live = cfg.depth * 4;
     const std::size_t max_live = cfg.capacity * 3 / 4;
 
@@ -295,55 +280,49 @@ RunStats run_flow(Book& book, const FlowConfig& cfg, std::size_t orders,
 
         if (kind == Kind::Cancel) {
             const auto target = live.pick(rng());
-            t0 = ticks();
+            t0 = ticks_begin();
             book.cancel(target.id);
-            t1 = ticks();
+            t1 = ticks_end();
             if (i >= warmup) {
-                out.cancel.push_back(
-                    static_cast<std::uint32_t>(t1 - t0));
+                out.cancel.push_back(static_cast<std::uint32_t>(t1 - t0));
                 ++stats.n_cancel;
             }
         } else if (kind == Kind::Reduce) {
             const auto target = live.pick(rng());
             if (target.qty < 2) {
                 // Nothing to shave off; count it as a cancel instead.
-                t0 = ticks();
+                t0 = ticks_begin();
                 book.cancel(target.id);
-                t1 = ticks();
+                t1 = ticks_end();
                 if (i >= warmup) {
-                    out.cancel.push_back(
-                        static_cast<std::uint32_t>(t1 - t0));
+                    out.cancel.push_back(static_cast<std::uint32_t>(t1 - t0));
                     ++stats.n_cancel;
                 }
             } else {
                 const ob::Quantity new_qty = 1 + rnd(rng, target.qty - 1);
-                t0 = ticks();
+                t0 = ticks_begin();
                 book.modify(target.id, target.price, new_qty);
-                t1 = ticks();
+                t1 = ticks_end();
                 if (i >= warmup) {
-                    out.reduce.push_back(
-                        static_cast<std::uint32_t>(t1 - t0));
+                    out.reduce.push_back(static_cast<std::uint32_t>(t1 - t0));
                     ++stats.n_reduce;
                 }
             }
         } else {
-            const ob::Side side =
-                rnd(rng, 2) == 0 ? ob::Side::Buy : ob::Side::Sell;
+            const ob::Side side = rnd(rng, 2) == 0 ? ob::Side::Buy : ob::Side::Sell;
             const bool want_cross = rnd(rng, 1000) < aggressive_upto;
             const auto bb = book.best_bid();
             const auto ba = book.best_ask();
             ob::Price price;
             if (want_cross) {
                 const auto slip = static_cast<ob::Price>(rnd(rng, 3));
-                price = side == ob::Side::Buy
-                            ? clamp(ba ? *ba + slip : mid)
-                            : clamp(bb ? *bb - slip : mid);
+                price = side == ob::Side::Buy ? clamp(ba ? *ba + slip : mid)
+                                              : clamp(bb ? *bb - slip : mid);
             } else {
                 const auto off = static_cast<ob::Price>(
                     geometric(rng, passive_stop, cfg.num_ticks / 4));
-                price = side == ob::Side::Buy
-                            ? clamp((bb ? *bb : mid) - off)
-                            : clamp((ba ? *ba : mid) + off);
+                price = side == ob::Side::Buy ? clamp((bb ? *bb : mid) - off)
+                                              : clamp((ba ? *ba : mid) + off);
                 // Stay passive when the offset would land on or through the
                 // opposite touch.
                 if (side == ob::Side::Buy && ba && price >= *ba) {
@@ -354,9 +333,9 @@ RunStats run_flow(Book& book, const FlowConfig& cfg, std::size_t orders,
             }
             const ob::Quantity qty = gen_qty();
             const ob::OrderId id = next_id++;
-            t0 = ticks();
+            t0 = ticks_begin();
             book.submit(id, side, ob::OrderType::Limit, price, qty);
-            t1 = ticks();
+            t1 = ticks_end();
 
             bool traded = false;
             for (const ob::Event& e : book.sink().buf) {
@@ -372,6 +351,9 @@ RunStats run_flow(Book& book, const FlowConfig& cfg, std::size_t orders,
             }
         }
 
+        for (const ob::Event& e : book.sink().buf) {
+            detail::fold(stats.stream_hash, e);
+        }
         live.on_events(book.sink().buf);
         ++stats.executed;
     }
@@ -379,8 +361,8 @@ RunStats run_flow(Book& book, const FlowConfig& cfg, std::size_t orders,
         stats.counters = counters->stop();
         stats.counted = counters->available();
     }
-    stats.measured = stats.n_cancel + stats.n_add_passive +
-                     stats.n_add_aggressive + stats.n_reduce;
+    stats.measured =
+        stats.n_cancel + stats.n_add_passive + stats.n_add_aggressive + stats.n_reduce;
     return stats;
 }
 

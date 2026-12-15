@@ -1,7 +1,15 @@
 cmake_minimum_required(VERSION 3.16)
 
+# The version lives in include/ob/version.hpp; read it rather than repeat it.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/include/ob/version.hpp" OB_VERSION_LINE
+     REGEX "#define OB_VERSION_STRING")
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" OB_VERSION "${OB_VERSION_LINE}")
+if(NOT OB_VERSION)
+    message(FATAL_ERROR "Could not read the version from include/ob/version.hpp")
+endif()
+
 project(orderbook
-        VERSION 0.1.0
+        VERSION ${OB_VERSION}
         DESCRIPTION "Price-time priority limit order book and matching engine"
         LANGUAGES CXX)
 
@@ -18,9 +26,14 @@ endif()
 
 option(OB_BUILD_TESTS "Build the test suite" ON)
 option(OB_BUILD_BENCH "Build the benchmark harness" ON)
+option(OB_BUILD_TOOLS "Build the ITCH replay and the threaded pipeline" ON)
 option(OB_WERROR      "Treat compiler warnings as errors" OFF)
 option(OB_NATIVE      "Compile with -march=native (required for meaningful benchmarks)" OFF)
 option(OB_SANITIZE    "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(OB_TSAN        "Build with ThreadSanitizer (not together with OB_SANITIZE)" OFF)
+option(OB_COVERAGE    "Build with coverage instrumentation (GCC or Clang, Debug)" OFF)
+option(OB_FUZZ        "Build the fuzz targets (libFuzzer under Clang)" OFF)
+option(OB_FUZZ_STANDALONE "Link the fuzz targets with the mutation driver even under Clang" OFF)
 
 # --------------------------------------------------------------------------
 # Shared compile settings
@@ -61,6 +74,35 @@ if(OB_SANITIZE)
     endif()
 endif()
 
+# ThreadSanitizer is for the lock-free ring and the pipeline built on it
+# (DECISIONS.md 017): a wrong memory ordering there is a data race that x86
+# usually hides. It cannot be combined with AddressSanitizer.
+if(OB_TSAN)
+    if(OB_SANITIZE)
+        message(FATAL_ERROR "OB_TSAN and OB_SANITIZE cannot be used together.")
+    elseif(MSVC)
+        message(WARNING "OB_TSAN is only wired up for GCC and Clang; ignoring.")
+    else()
+        target_compile_options(ob_flags INTERFACE
+            -fsanitize=thread -fno-omit-frame-pointer -g)
+        target_link_options(ob_flags INTERFACE -fsanitize=thread)
+    endif()
+endif()
+
+# Line and branch coverage of the test suite. Meaningful in a Debug build:
+# optimisation merges and removes the lines being counted.
+if(OB_COVERAGE)
+    if(MSVC)
+        message(WARNING "OB_COVERAGE is only wired up for GCC and Clang; ignoring.")
+    else()
+        # -fprofile-update=atomic: the pipeline tests run three threads through
+        # the same counters, and unsynchronised updates corrupt them.
+        target_compile_options(ob_flags INTERFACE
+            --coverage -fprofile-update=atomic -O0 -g)
+        target_link_options(ob_flags INTERFACE --coverage)
+    endif()
+endif()
+
 # --------------------------------------------------------------------------
 # The engine
 #
@@ -87,9 +129,20 @@ if(OB_BUILD_BENCH)
     add_subdirectory(bench)
 endif()
 
+if(OB_BUILD_TOOLS)
+    add_subdirectory(tools)
+endif()
+
+if(OB_FUZZ)
+    add_subdirectory(fuzz)
+endif()
+
 message(STATUS "orderbook ${PROJECT_VERSION}")
 message(STATUS "  build type : ${CMAKE_BUILD_TYPE}")
 message(STATUS "  tests      : ${OB_BUILD_TESTS}")
 message(STATUS "  benchmarks : ${OB_BUILD_BENCH}")
+message(STATUS "  tools      : ${OB_BUILD_TOOLS}")
 message(STATUS "  sanitizers : ${OB_SANITIZE}")
+message(STATUS "  tsan       : ${OB_TSAN}")
+message(STATUS "  coverage   : ${OB_COVERAGE}")
 message(STATUS "  native arch: ${OB_NATIVE}")

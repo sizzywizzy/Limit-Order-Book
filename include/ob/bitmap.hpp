@@ -128,15 +128,13 @@ public:
         }
         const std::uint32_t t = i - 1;
         const std::uint32_t w0 = t >> 6;
-        if (const std::uint64_t m =
-                l0_[w0] & (~std::uint64_t{0} >> (63u - (t & 63u)))) {
+        if (const std::uint64_t m = l0_[w0] & (~std::uint64_t{0} >> (63u - (t & 63u)))) {
             return (w0 << 6) | msb(m);
         }
         const std::uint32_t w1 = w0 >> 6;
         const std::uint32_t b1 = w0 & 63u;
         if (b1 > 0) {
-            if (const std::uint64_t m =
-                    l1_[w1] & (~std::uint64_t{0} >> (64u - b1))) {
+            if (const std::uint64_t m = l1_[w1] & (~std::uint64_t{0} >> (64u - b1))) {
                 const std::uint32_t v0 = (w1 << 6) | msb(m);
                 return (v0 << 6) | msb(l0_[v0]);
             }
