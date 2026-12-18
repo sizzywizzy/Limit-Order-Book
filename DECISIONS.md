@@ -107,16 +107,20 @@ the build manual sketches); `boost::intrusive::list`.
 
 **Reasoning.** Intrusive-ness is the non-negotiable part: it is what makes cancel O(1) with no
 search and no deallocation, and cancel volume is why this project exists. Indices rather than
-pointers is the refinement: they are half the size (8 bytes of links per order instead of 16,
-so `FastOrder` is 48 bytes — under one cache line), they stay valid under anything that moves
-the pool's storage, they serialise trivially, and the pool's free list can reuse the same
-`next` field with no casting games. The index arithmetic (`pool[i]`) costs one add against a
-base register that the optimiser keeps hot.
+pointers is the refinement: they are half the size (8 bytes of links per order instead of
+16), they stay valid under anything that moves the pool's storage, they serialise trivially,
+and the pool's free list can reuse the same `next` field with no casting games. The index
+arithmetic (`pool[i]`) costs one add against a base register that the optimiser keeps hot.
 
 **Consequences.** Order lifetime is manual: a slot's contents are dead the instant it returns
 to the pool, and nothing enforces that except discipline and the ordering rule in 007/3.5 —
 which is precisely what the sanitised differential run exists to check mechanically. A book is
 limited to 2³²−2 concurrent orders, which is not a real limit for a per-instrument book.
+
+**Later change.** `FastOrder` no longer stores its price, which is `base + tick`. That took
+the slot from 40 bytes to 32, two per cache line, and a `static_assert` holds it there
+(RESULTS.md, optimisation history). With pointer links the same fields would need 40 bytes.
+The owner added by 013 went into what was padding.
 
 ---
 
@@ -225,6 +229,11 @@ after every operation.
 **Consequences.** The sink type is part of the book's type (`FastBook<VectorSink>`), so
 production and test instantiations are distinct types — acceptable in exchange for zero
 dispatch cost. Consumers wanting level deltas compute them from the stream.
+
+**Later change (012, 013, 014).** The stream now has seven event types. `Done` ends an
+incoming order that does not rest (012), and `StateChanged` records a halt or a reopening
+(014). `Cancelled` and `Done` carry an `EndReason`, and `Accepted` carries the order's owner
+(013, 015). The event is still 40 bytes: the new fields went into what was padding.
 
 ---
 

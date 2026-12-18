@@ -74,31 +74,50 @@ sometimes adverse.
 | `OrderId` | `std::uint64_t` | Client-assigned. **0 is reserved** (empty marker in the id index) and rejected. Uniqueness among live orders is enforced with a `DuplicateId` rejection. |
 | `Side` | `enum class : uint8_t` | `Buy`, `Sell`. |
 | `OrderType` | `enum class : uint8_t` | `Limit`, `Market`, `IOC`, `FOK`. |
+| `OwnerId` | `std::uint16_t` | Who an order belongs to, for self-trade prevention. 0 means no owner. |
+| `TradingState` | `enum class : uint8_t` | `Open`, `Halted`. |
+| `StpPolicy` | `enum class : uint8_t` | `CancelNewest` (default), `CancelOldest`. |
 | `OptionSeries` | struct | Underlying id, expiry (YYYYMMDD), strike, `OptionRight`, `ExerciseStyle::European`. |
 | `LevelView` | struct | One row of a level-2 snapshot: price, aggregate qty, order count. |
 | `Event` | struct | Fixed-layout value with defaulted `==`; see section 5. |
 | `npos32` | `std::uint32_t` | "No slot" sentinel for all index-linked structures. |
 
-Both engines share one public interface (identical signatures, identical event semantics):
+All three books (`FastBook`, `NaiveBook` and the `std::map` baseline `MapBook`) share one
+public interface (identical signatures, identical event semantics):
 
 ```cpp
 Book(base_price, num_ticks, capacity);            // + overload taking OptionSeries
 Book(series, base_price, num_ticks, capacity);
 
-void submit(id, side, type, price, qty);
+void submit(id, side, type, price, qty, owner = 0);             // owner: section 4.1
 void cancel(id);
 void modify(id, new_price, new_qty);
+
+void         set_state(TradingState);                           // section 4.4
+TradingState state();
+void         set_stp_policy(StpPolicy);                         // section 4.1
+StpPolicy    stp_policy();
 
 std::optional<Price>    best_bid() / best_ask();
 Quantity                quantity_at(side, price);
 std::optional<Quantity> open_quantity(id);
 std::size_t             order_count();
+std::optional<OrderId>  front_order(side);                      // head of the best-price queue
 std::size_t             snapshot(side, std::span<LevelView>);   // best-first
 const char*             validate();                             // nullptr = invariants hold
+
+const OptionSeries&     instrument();
+Price                   base_price();
+std::size_t             num_ticks() / capacity();
+Sink&                   sink();
 ```
 
-Engines are class templates over an **event sink** (`FastBook<Sink>`, `NaiveBook<Sink>`);
-`NullSink` (default) compiles to nothing, `VectorSink` records for tests (DECISIONS.md 008).
+`FastBook` has one call the other two do not: `replay(event)`, which applies one recorded
+event so that a book can be rebuilt from its log (section 4.5).
+
+The books are class templates over an **event sink** (`FastBook<Sink>`, `NaiveBook<Sink>`,
+`obbaseline::MapBook<Sink>`); `NullSink` (default) compiles to nothing, `VectorSink` records
+for tests (DECISIONS.md 008).
 
 ---
 
@@ -167,15 +186,20 @@ The links live **inside** `FastOrder`, as 32-bit slot indices rather than pointe
 (DECISIONS.md 004):
 
 ```cpp
-struct FastOrder {                 // 48 bytes
+struct FastOrder {                 // 32 bytes: two per cache line
     OrderId       id;
-    Price         price;
     Quantity      qty;             // remaining
     std::uint32_t prev, next;      // intrusive links; `next` doubles as free list
-    std::uint32_t tick;            // owning level = price - base, cached
+    std::uint32_t tick;            // owning level; the price is base + tick
     Side          side;
+    std::uint8_t  pad_;
+    OwnerId       owner;           // self-trade prevention (DECISIONS.md 013)
 };
 ```
+
+There is no stored price. A resting order's price is `base + tick`, so a `price` field would
+repeat what `tick` already says; dropping it took the slot from 40 bytes to 32 (RESULTS.md,
+optimisation history). A `static_assert` holds the size at 32.
 
 Given a slot index, unlinking (`IndexFifo::unlink`) is four writes plus the level bookkeeping:
 
@@ -211,9 +235,12 @@ differential CI job exists to catch.
 
 ### 3.6 How the pieces fit
 
-Both engines satisfy one interface and emit the same events. `FastBook` owns four structures;
+All three books satisfy one interface and emit the same events. `FastBook` owns four structures;
 `Level` holds only a head/tail pair, the FIFO's links live inside `FastOrder` in the pool, and
-the bitmap answers "best price" with no tree and no cursor to keep in step.
+the bitmap answers "best price" with no tree and no cursor to keep in step. `MapBook` is the
+baseline in `baseline/book_map.hpp`, outside the engine: its `Levels` is a `std::map` from
+price to level and its `Index` is a `std::unordered_map` from id to the order's position
+(DECISIONS.md 011).
 
 ```mermaid
 classDiagram
@@ -221,12 +248,15 @@ classDiagram
 
     class Book~Sink~ {
         <<interface>>
-        +submit(id, side, type, price, qty)
+        +submit(id, side, type, price, qty, owner)
         +cancel(id)
         +modify(id, new_price, new_qty)
+        +set_state(state)
+        +set_stp_policy(policy)
         +best_bid() Price
         +best_ask() Price
         +quantity_at(side, price) Quantity
+        +front_order(side) OrderId
         +snapshot(side, out) size_t
         +validate() error
     }
@@ -235,15 +265,28 @@ classDiagram
         -Price base_
         -size_t num_ticks_
         -OptionSeries series_
-        -match(taker, side, limit, qty) Quantity
-        -rest(id, side, price, qty)
+        -TradingState state_
+        -StpPolicy stp_
+        +replay(event) bool
+        -match(taker, side, limit, qty, owner) Matched
+        -place(id, side, price, qty, owner)
         -remove_resting(slot)
     }
 
     class NaiveBook~Sink~ {
         -vector~NaiveLevel~ sides_
         -locate(id) Loc
-        -match(taker, side, limit, qty) Quantity
+        -match(taker, side, limit, qty, owner) Matched
+        -rest(id, side, price, qty, owner)
+    }
+
+    class MapBook~Sink~ {
+        <<baseline>>
+        -Levels sides_
+        -Index index_
+        -match(taker, side, limit, qty, owner) Matched
+        -rest(id, side, price, qty, owner)
+        -remove(found)
     }
 
     class TieredBitmap {
@@ -280,12 +323,12 @@ classDiagram
 
     class FastOrder {
         +OrderId id
-        +Price price
         +Quantity qty
         +uint32 prev
         +uint32 next
         +uint32 tick
         +Side side
+        +OwnerId owner
     }
 
     class IdIndex {
@@ -299,6 +342,8 @@ classDiagram
         +EventType type
         +Side side
         +RejectReason reason
+        +EndReason end
+        +OwnerId owner
         +OrderId id
         +OrderId maker_id
         +Price price
@@ -320,6 +365,7 @@ classDiagram
 
     Book~Sink~ <|.. FastBook~Sink~ : implements
     Book~Sink~ <|.. NaiveBook~Sink~ : implements
+    Book~Sink~ <|.. MapBook~Sink~ : implements
     FastBook~Sink~ *-- "2 x num_ticks" Level : flat array, indexed by tick
     FastBook~Sink~ *-- "2" TieredBitmap : occupancy, O(1) best price
     FastBook~Sink~ *-- "1" SlotPool~FastOrder~ : all orders, pre-allocated
@@ -330,6 +376,7 @@ classDiagram
     SlotPool~FastOrder~ o-- "capacity" FastOrder : owns
     FastBook~Sink~ ..> Event : emits
     NaiveBook~Sink~ ..> Event : emits
+    MapBook~Sink~ ..> Event : emits
     Event ..> EventSink : delivered to
 ```
 
